@@ -1,0 +1,6 @@
+/target
+/shots
+*.json
+media/
+.env
+.DS_Store

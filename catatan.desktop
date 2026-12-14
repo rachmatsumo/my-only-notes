@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=My Only Notes
+GenericName=Buku Catatan
+GenericName[en]=Notebook
+Comment=Aplikasi catatan ala OneNote dengan enkripsi kata sandi
+Comment[en]=OneNote-style notebook app with password encryption
+Exec=catatan
+Icon=catatan
+Terminal=false
+Categories=Office;Utility;TextEditor;
+Keywords=notes;onenote;catatan;notebook;encrypted;my only notes;
+StartupWMClass=catatan
+StartupNotify=true

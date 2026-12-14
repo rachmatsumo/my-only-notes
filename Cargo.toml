@@ -1,0 +1,24 @@
+[package]
+name = "catatan"
+version = "0.3.0"
+edition = "2021"
+authors = ["Abdul Rachmat"]
+description = "My Only Notes — Aplikasi catatan modern ala OneNote untuk Ubuntu dengan enkripsi kata sandi, sortir offline, gambar, pengingat, dan Claude AI"
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+dirs = "5"
+ttf-parser = "0.25"
+arboard = { version = "3", features = ["wayland-data-control"] }
