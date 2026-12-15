@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::i18n::Lang;
+#[cfg(target_os = "linux")]
 use crate::model::NotebookStore;
+#[cfg(target_os = "linux")]
 use crate::ubuntu::ICON_64;
 
 /// Pet sizes selectable from the tray menu. Index order matches `NotebookStore::coolby_size`.
@@ -48,6 +50,7 @@ impl TrayShared {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct CoolbyTray {
     shared: Arc<TrayShared>,
     data_file: PathBuf,
@@ -55,6 +58,7 @@ struct CoolbyTray {
     lang: Lang,
 }
 
+#[cfg(target_os = "linux")]
 impl CoolbyTray {
     /// Persists the chosen size so the main app (and future launches) picks it up too.
     fn save_size(&self, size_idx: u8) {
@@ -64,6 +68,7 @@ impl CoolbyTray {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl ksni::Tray for CoolbyTray {
     fn id(&self) -> String {
         "my-only-notes-coolby".into()
@@ -140,6 +145,7 @@ impl ksni::Tray for CoolbyTray {
 }
 
 /// Converts the embedded RGBA PNG icon into ksni's required ARGB32 (network byte order) format.
+#[cfg(target_os = "linux")]
 fn load_tray_icon() -> Option<ksni::Icon> {
     let img = image::load_from_memory(ICON_64).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
@@ -175,6 +181,7 @@ mod tests {
         assert!(shared.toggle_visible());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn load_tray_icon_converts_to_argb32_network_order() {
         let icon = load_tray_icon().expect("embedded icon should decode");
@@ -185,6 +192,7 @@ mod tests {
 /// Spawns the tray icon on a dedicated background OS thread (with its own tiny Tokio runtime),
 /// so it runs independently of the floating pet's winit/egui event loop. Fails silently (the
 /// floating pet window keeps working without a tray icon) if the desktop has no tray support.
+#[cfg(target_os = "linux")]
 pub fn spawn_tray(shared: Arc<TrayShared>, data_file: PathBuf, lang: Lang) {
     let Some(icon) = load_tray_icon() else {
         return;
@@ -208,3 +216,6 @@ pub fn spawn_tray(shared: Arc<TrayShared>, data_file: PathBuf, lang: Lang) {
         });
     });
 }
+
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_tray(_shared: Arc<TrayShared>, _data_file: PathBuf, _lang: Lang) {}

@@ -648,9 +648,21 @@ pub fn is_floating_desktop_running() -> bool {
     if pid == std::process::id() {
         return false;
     }
-    // Check /proc/<pid> on Linux to ensure the floating process is genuinely alive
-    let proc_path = PathBuf::from(format!("/proc/{pid}"));
-    if proc_path.exists() {
+    #[cfg(target_os = "linux")]
+    let alive = PathBuf::from(format!("/proc/{pid}")).exists();
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let alive = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    #[cfg(windows)]
+    let alive = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+        .unwrap_or(false);
+    if alive {
         true
     } else {
         let _ = std::fs::remove_file(path);
@@ -675,7 +687,12 @@ pub fn stop_floating_desktop_pet() {
     let path = floating_pid_file();
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(pid) = raw.trim().parse::<u32>() {
+            #[cfg(unix)]
             let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+            #[cfg(windows)]
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .status();
         }
     }
     clear_floating_pid();

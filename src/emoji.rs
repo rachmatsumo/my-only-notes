@@ -163,6 +163,7 @@ fn noto_emoji_bytes() -> Option<&'static [u8]> {
                 "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
                 "/usr/share/fonts/noto-emoji/NotoColorEmoji.ttf",
                 "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
+                "/System/Library/Fonts/Apple Color Emoji.ttc",
             ];
             for path in candidates {
                 if let Ok(bytes) = fs::read(path) {

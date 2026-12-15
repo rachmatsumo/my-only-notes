@@ -38,7 +38,16 @@ Seluruh catatan, gambar lampiran, dan konfigurasi Anda **tidak pernah disimpan d
 
 ---
 
-## Cara Membangun & Memasang di Ubuntu
+## Unduh & Pasang
+
+Unduh paket siap pasang (tanpa perlu Rust/Cargo) dari halaman **[GitHub Releases](https://github.com/rachmatsumo/my-only-notes/releases)**:
+- **Ubuntu / Debian**: `my-only-notes_<versi>_amd64.deb` → `sudo apt install ./my-only-notes_*.deb`
+- **Windows**: `MyOnlyNotes_<versi>_windows_x86_64.exe` → langsung jalankan
+- **macOS (Apple Silicon & Intel)**: `MyOnlyNotes_<versi>_macos_universal.dmg` → seret ke *Applications*
+
+---
+
+## Cara Membangun dari Source Code (Ubuntu)
 
 Pastikan toolchain Rust (`cargo` & `rustc`) sudah terpasang di Ubuntu Anda:
 

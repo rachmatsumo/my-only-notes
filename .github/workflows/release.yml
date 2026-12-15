@@ -1,0 +1,177 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Linux (.deb amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Build .deb package
+        run: |
+          chmod +x build-deb.sh
+          ./build-deb.sh
+
+      - name: Upload Linux .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: dist/*.deb
+
+  build-windows:
+    name: Windows (.exe x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows release binary
+        run: cargo build --release
+
+      - name: Prepare Windows artifact
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\catatan.exe "dist\MyOnlyNotes_${version}_windows_x86_64.exe"
+
+      - name: Upload Windows .exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: dist/*.exe
+
+  build-macos:
+    name: macOS (.dmg Universal)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build universal macOS binary
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p target/universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/catatan \
+            target/x86_64-apple-darwin/release/catatan \
+            -output target/universal/catatan
+
+      - name: Package .app bundle and .dmg
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          APP_DIR="target/macos-pkg/My Only Notes.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" dist
+
+          cp target/universal/catatan "${APP_DIR}/Contents/MacOS/catatan"
+          chmod +x "${APP_DIR}/Contents/MacOS/catatan"
+
+          # Generate .icns icon from assets/icon-512.png
+          ICONSET="target/macos-pkg/catatan.iconset"
+          mkdir -p "${ICONSET}"
+          sips -z 16 16     assets/icon-512.png --out "${ICONSET}/icon_16x16.png" >/dev/null
+          sips -z 32 32     assets/icon-512.png --out "${ICONSET}/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32     assets/icon-512.png --out "${ICONSET}/icon_32x32.png" >/dev/null
+          sips -z 64 64     assets/icon-512.png --out "${ICONSET}/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128   assets/icon-512.png --out "${ICONSET}/icon_128x128.png" >/dev/null
+          sips -z 256 256   assets/icon-512.png --out "${ICONSET}/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   assets/icon-512.png --out "${ICONSET}/icon_256x256.png" >/dev/null
+          sips -z 512 512   assets/icon-512.png --out "${ICONSET}/icon_256x256@2x.png" >/dev/null
+          cp assets/icon-512.png "${ICONSET}/icon_512x512.png"
+          iconutil -c icns "${ICONSET}" -o "${APP_DIR}/Contents/Resources/catatan.icns"
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>My Only Notes</string>
+            <key>CFBundleDisplayName</key>
+            <string>My Only Notes</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.abdulrachmat.myonlynotes</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>catatan</string>
+            <key>CFBundleIconFile</key>
+            <string>catatan</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          mkdir -p target/dmg-src
+          cp -R "${APP_DIR}" target/dmg-src/
+          ln -s /Applications target/dmg-src/Applications
+          hdiutil create -volname "My Only Notes" \
+            -srcfolder target/dmg-src \
+            -ov -format UDZO \
+            "dist/MyOnlyNotes_${VERSION}_macos_universal.dmg"
+
+      - name: Upload macOS .dmg
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

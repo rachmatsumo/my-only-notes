@@ -29,8 +29,9 @@ pub fn load_header_icon_image() -> Option<egui::ColorImage> {
     ))
 }
 
-/// Finds a native Ubuntu / Linux sans-serif system font for crisp native typography.
+/// Finds a native sans-serif system font for crisp native typography across Linux, Windows, and macOS.
 pub fn find_system_font() -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
     let candidates = [
         "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
         "/usr/share/fonts/truetype/ubuntu/UbuntuSans-Regular.ttf",
@@ -38,6 +39,20 @@ pub fn find_system_font() -> Option<Vec<u8>> {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     ];
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\calibri.ttf",
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+    ];
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    let candidates: [&str; 0] = [];
     for path in candidates {
         if let Ok(bytes) = fs::read(path) {
             return Some(bytes);
@@ -46,14 +61,27 @@ pub fn find_system_font() -> Option<Vec<u8>> {
     None
 }
 
-/// Finds Ubuntu system symbol/emoji vector fallback fonts so emojis & Unicode symbols
+/// Finds system symbol/emoji vector fallback fonts so emojis & Unicode symbols
 /// render cleanly inside both TextEdit and rich text views.
 pub fn find_symbol_fallback_fonts() -> Vec<(String, Vec<u8>)> {
+    #[cfg(target_os = "linux")]
     let candidates = [
         ("noto_symbols2", "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"),
         ("noto_symbols", "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf"),
         ("dejavu_sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
     ];
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        ("segoe_symbol", r"C:\Windows\Fonts\seguisym.ttf"),
+        ("segoe_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        ("apple_symbols", "/System/Library/Fonts/Apple Symbols.ttf"),
+        ("arial_unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+    ];
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    let candidates: [(&str, &str); 0] = [];
     let mut out = Vec::new();
     for (name, path) in candidates {
         if let Ok(bytes) = fs::read(path) {
@@ -64,13 +92,26 @@ pub fn find_symbol_fallback_fonts() -> Vec<(String, Vec<u8>)> {
 }
 
 pub fn is_desktop_installed() -> bool {
-    dirs::data_local_dir()
-        .map(|d| d.join("applications").join("catatan.desktop").exists())
-        .unwrap_or(false)
+    #[cfg(target_os = "linux")]
+    {
+        dirs::data_local_dir()
+            .map(|d| d.join("applications").join("catatan.desktop").exists())
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 /// Installs the binary, icons (SVG + PNG sizes), and `.desktop` launcher into
-/// `~/.local/bin`, `~/.local/share/icons/hicolor`, and `~/.local/share/applications`.
+/// `~/.local/bin`, `~/.local/share/icons/hicolor`, and `~/.local/share/applications` (Linux only).
+#[cfg(not(target_os = "linux"))]
+pub fn install_desktop_integration() -> Result<String, String> {
+    Ok("Integrasi menu desktop hanya diperlukan di Linux/Ubuntu.".into())
+}
+
+#[cfg(target_os = "linux")]
 pub fn install_desktop_integration() -> Result<String, String> {
     let home = dirs::home_dir().ok_or("Direktori home tidak ditemukan")?;
     let bin_dir = home.join(".local").join("bin");
@@ -139,7 +180,8 @@ pub fn install_desktop_integration() -> Result<String, String> {
     Ok("My Only Notes terpasang di menu aplikasi Ubuntu lengkap dengan ikon!".into())
 }
 
-/// Opens Ubuntu's native file chooser (`zenity` / `kdialog`) to select one or more note files.
+/// Opens native file chooser to select one or more note files.
+#[cfg(target_os = "linux")]
 pub fn pick_import_files() -> Vec<PathBuf> {
     if let Ok(out) = Command::new("zenity")
         .args([
@@ -179,7 +221,20 @@ pub fn pick_import_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Opens Ubuntu's native folder chooser (`zenity` / `kdialog`) to import a folder as a new section.
+#[cfg(not(target_os = "linux"))]
+pub fn pick_import_files() -> Vec<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Impor Berkas Catatan")
+        .add_filter(
+            "Catatan",
+            &["txt", "md", "markdown", "html", "htm", "org", "rst", "note"],
+        )
+        .pick_files()
+        .unwrap_or_default()
+}
+
+/// Opens native folder chooser to import a folder as a new section.
+#[cfg(target_os = "linux")]
 pub fn pick_import_folder() -> Option<PathBuf> {
     if let Ok(out) = Command::new("zenity")
         .args([
@@ -212,7 +267,15 @@ pub fn pick_import_folder() -> Option<PathBuf> {
     None
 }
 
-/// Opens Ubuntu's native file chooser (`zenity` / `kdialog`) to pick an image to insert into a note.
+#[cfg(not(target_os = "linux"))]
+pub fn pick_import_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Pilih Folder Catatan untuk Diimpor")
+        .pick_folder()
+}
+
+/// Opens native file chooser to pick an image to insert into a note.
+#[cfg(target_os = "linux")]
 pub fn pick_image_file() -> Option<PathBuf> {
     if let Ok(out) = Command::new("zenity")
         .args([
@@ -246,10 +309,19 @@ pub fn pick_image_file() -> Option<PathBuf> {
     None
 }
 
-/// Opens Ubuntu's native save-file dialog (`zenity` / `kdialog`) to export the active page as
+#[cfg(not(target_os = "linux"))]
+pub fn pick_image_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Pilih Gambar untuk Disisipkan")
+        .add_filter("Gambar", &["png", "jpg", "jpeg", "webp", "gif"])
+        .pick_file()
+}
+
+/// Opens native save-file dialog to export the active page as
 /// `target_ext` (one of `pdf`, `docx`, `html`, `md`, `txt`). The suggested filename and the
 /// first/active filter both match `target_ext`, so just hitting Save keeps the format the
 /// person picked in the Export submenu instead of silently falling back to `.md`.
+#[cfg(target_os = "linux")]
 pub fn pick_export_file(default_name: &str, target_ext: &str) -> Option<PathBuf> {
     let safe = sanitize_filename(default_name);
     let suggested = dirs::document_dir()
@@ -303,6 +375,32 @@ pub fn pick_export_file(default_name: &str, target_ext: &str) -> Option<PathBuf>
         }
     }
     None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pick_export_file(default_name: &str, target_ext: &str) -> Option<PathBuf> {
+    let safe = sanitize_filename(default_name);
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Ekspor Halaman")
+        .set_file_name(format!("{safe}.{target_ext}"));
+    if let Some(dir) = dirs::document_dir().or_else(dirs::home_dir) {
+        dialog = dialog.set_directory(dir);
+    }
+    let all_filters = [
+        ("PDF", "pdf"),
+        ("Word", "docx"),
+        ("HTML", "html"),
+        ("Markdown", "md"),
+        ("Teks Biasa", "txt"),
+    ];
+    for (label, ext) in all_filters
+        .iter()
+        .filter(|(_, ext)| *ext == target_ext)
+        .chain(all_filters.iter().filter(|(_, ext)| *ext != target_ext))
+    {
+        dialog = dialog.add_filter(*label, &[*ext]);
+    }
+    dialog.save_file()
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -382,11 +480,28 @@ pub fn export_via_libreoffice(html: &str, out_path: &Path, target_ext: &str) -> 
     result
 }
 
-/// Sends a native Ubuntu desktop notification via `notify-send` when a reminder fires.
+/// Sends a native desktop notification when a reminder fires.
 pub fn send_desktop_notification(title: &str, body: &str) {
-    let _ = Command::new("notify-send")
-        .args(["-a", "My Only Notes", "-i", "catatan", title, body])
-        .spawn();
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("notify-send")
+            .args(["-a", "My Only Notes", "-i", "catatan", title, body])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            esc(body),
+            esc(title)
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).spawn();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (title, body);
+    }
 }
 
 #[cfg(test)]

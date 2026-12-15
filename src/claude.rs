@@ -123,11 +123,19 @@ impl ClaudeConfig {
 /// Locates the local `claude` CLI binary on Ubuntu (searching PATH, ~/.local/bin, and nvm paths
 /// so it works even when launched from the Ubuntu Dock).
 pub fn find_claude_cli() -> Option<PathBuf> {
-    if let Ok(out) = Command::new("which").arg("claude").output() {
+    #[cfg(windows)]
+    let lookup_cmd = "where";
+    #[cfg(not(windows))]
+    let lookup_cmd = "which";
+
+    if let Ok(out) = Command::new(lookup_cmd).arg("claude").output() {
         if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() && Path::new(&p).is_file() {
-                return Some(PathBuf::from(p));
+            if let Some(first) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|s| !s.is_empty() && Path::new(s).is_file())
+            {
+                return Some(PathBuf::from(first));
             }
         }
     }
