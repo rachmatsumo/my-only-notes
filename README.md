@@ -48,6 +48,10 @@ cargo run --release
 
 # 2. Atau pasang secara native ke Menu Aplikasi & Dock Ubuntu
 ./install-ubuntu.sh
+
+# 3. Atau bangun paket .deb siap pasang
+./build-deb.sh
+sudo apt install ./dist/my-only-notes_0.3.0_amd64.deb
 ```
 
 Anda juga bisa memasang atau memperbarui pintasan Dock kapan saja langsung dari dalam aplikasi lewat tombol **Pasang ke Menu Ubuntu** di pojok kiri bawah.
