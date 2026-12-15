@@ -246,27 +246,42 @@ pub fn pick_image_file() -> Option<PathBuf> {
     None
 }
 
-/// Opens Ubuntu's native save-file dialog (`zenity` / `kdialog`) to export the active page.
-pub fn pick_export_file(default_name: &str) -> Option<PathBuf> {
+/// Opens Ubuntu's native save-file dialog (`zenity` / `kdialog`) to export the active page as
+/// `target_ext` (one of `pdf`, `docx`, `html`, `md`, `txt`). The suggested filename and the
+/// first/active filter both match `target_ext`, so just hitting Save keeps the format the
+/// person picked in the Export submenu instead of silently falling back to `.md`.
+pub fn pick_export_file(default_name: &str, target_ext: &str) -> Option<PathBuf> {
     let safe = sanitize_filename(default_name);
     let suggested = dirs::document_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(format!("{safe}.md"));
+        .join(format!("{safe}.{target_ext}"));
 
-    if let Ok(out) = Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--save",
-            "--confirm-overwrite",
-            "--title=Ekspor Halaman",
-            &format!("--filename={}", suggested.display()),
-            "--file-filter=HTML (*.html) | *.html",
-            "--file-filter=Markdown (*.md) | *.md",
-            "--file-filter=Teks Biasa (*.txt) | *.txt",
-        ])
-        .output()
-    {
+    let all_filters = [
+        ("PDF (*.pdf) | *.pdf", "pdf"),
+        ("Word (*.docx) | *.docx", "docx"),
+        ("HTML (*.html) | *.html", "html"),
+        ("Markdown (*.md) | *.md", "md"),
+        ("Teks Biasa (*.txt) | *.txt", "txt"),
+    ];
+    // Put the matching filter first so it's the dialog's active/default one.
+    let mut filter_args: Vec<String> = all_filters
+        .iter()
+        .filter(|(_, ext)| *ext == target_ext)
+        .chain(all_filters.iter().filter(|(_, ext)| *ext != target_ext))
+        .map(|(f, _)| format!("--file-filter={f}"))
+        .collect();
+
+    let mut zenity_args = vec![
+        "--file-selection".to_string(),
+        "--save".to_string(),
+        "--confirm-overwrite".to_string(),
+        "--title=Ekspor Halaman".to_string(),
+        format!("--filename={}", suggested.display()),
+    ];
+    zenity_args.append(&mut filter_args);
+
+    if let Ok(out) = Command::new("zenity").args(&zenity_args).output() {
         if out.status.success() {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !p.is_empty() {
@@ -313,9 +328,95 @@ pub fn export_text(path: &Path, content: &str) -> Result<(), String> {
     fs::write(path, content).map_err(|e| format!("Gagal mengekspor: {e}"))
 }
 
+/// Converts a standalone HTML document to PDF or Word (`target_ext`: "pdf" or "docx") by
+/// shelling out to LibreOffice's headless converter (`soffice`/`libreoffice`), since that's
+/// the one widely-available, offline, no-extra-dependency way to produce real PDF/DOCX files
+/// on Ubuntu. Requires LibreOffice to be installed.
+pub fn export_via_libreoffice(html: &str, out_path: &Path, target_ext: &str) -> Result<(), String> {
+    let binary = ["soffice", "libreoffice"]
+        .into_iter()
+        .find(|bin| Command::new(bin).arg("--version").output().is_ok())
+        .ok_or_else(|| {
+            "LibreOffice tidak ditemukan. Instal dengan: sudo apt install libreoffice".to_string()
+        })?;
+
+    let work_dir = std::env::temp_dir().join(format!("catatan-export-{}", std::process::id()));
+    fs::create_dir_all(&work_dir).map_err(|e| format!("Gagal membuat folder sementara: {e}"))?;
+
+    let stem = out_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("catatan");
+    let input_path = work_dir.join(format!("{stem}.html"));
+    fs::write(&input_path, html).map_err(|e| format!("Gagal menulis berkas sementara: {e}"))?;
+
+    // HTML is auto-detected as a "Writer/Web" document, which has no direct HTML->DOCX export
+    // filter; naming the Word filter explicitly makes LibreOffice route through Writer instead.
+    let convert_to = if target_ext == "docx" {
+        "docx:MS Word 2007 XML".to_string()
+    } else {
+        target_ext.to_string()
+    };
+
+    let output = Command::new(binary)
+        .args(["--headless", "--convert-to", &convert_to, "--outdir"])
+        .arg(&work_dir)
+        .arg(&input_path)
+        .output()
+        .map_err(|e| format!("Gagal menjalankan LibreOffice: {e}"))?;
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err(format!(
+            "Konversi LibreOffice gagal: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    let converted = work_dir.join(format!("{stem}.{target_ext}"));
+    let result = fs::rename(&converted, out_path).or_else(|_| {
+        fs::copy(&converted, out_path)
+            .map(|_| ())
+            .map_err(|e| format!("Gagal menyalin hasil konversi: {e}"))
+    });
+    let _ = fs::remove_dir_all(&work_dir);
+    result
+}
+
 /// Sends a native Ubuntu desktop notification via `notify-send` when a reminder fires.
 pub fn send_desktop_notification(title: &str, body: &str) {
     let _ = Command::new("notify-send")
         .args(["-a", "My Only Notes", "-i", "catatan", title, body])
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn libreoffice_available() -> bool {
+        ["soffice", "libreoffice"]
+            .into_iter()
+            .any(|bin| Command::new(bin).arg("--version").output().is_ok())
+    }
+
+    #[test]
+    fn exports_html_to_pdf_and_docx_when_libreoffice_is_present() {
+        if !libreoffice_available() {
+            eprintln!("skipping: LibreOffice not installed in this environment");
+            return;
+        }
+        let html = "<html><head><title>T</title></head><body><h1>Hi</h1><p>Body.</p></body></html>";
+        let dir = std::env::temp_dir().join(format!("catatan-export-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let pdf_path = dir.join("note.pdf");
+        export_via_libreoffice(html, &pdf_path, "pdf").expect("pdf export should succeed");
+        assert!(pdf_path.exists());
+
+        let docx_path = dir.join("note.docx");
+        export_via_libreoffice(html, &docx_path, "docx").expect("docx export should succeed");
+        assert!(docx_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

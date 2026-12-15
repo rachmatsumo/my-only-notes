@@ -10,15 +10,17 @@ pub const NOTE_EXTS: &[&str] = &[
     "txt", "md", "markdown", "html", "htm", "org", "rst", "log", "csv",
 ];
 
+// "Biru" (blue) leads the list so new books/sections auto-cycle through non-purple colors
+// first; "Ungu" (purple) is still available for anyone who wants to pick it manually.
 pub const SWATCH_COLORS: &[(&str, &str)] = &[
-    ("Ungu", "#8B5CF6"),
     ("Biru", "#38BDF8"),
+    ("Teal", "#2DD4BF"),
     ("Hijau", "#34D399"),
     ("Kuning", "#FBBF24"),
-    ("Merah Muda", "#FB7185"),
     ("Oranye", "#FB923C"),
-    ("Teal", "#2DD4BF"),
+    ("Merah Muda", "#FB7185"),
     ("Indigo", "#818CF8"),
+    ("Ungu", "#8B5CF6"),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,8 +32,69 @@ pub struct NotebookStore {
     pub show_coolby: bool,
     #[serde(default)]
     pub coolby_float_on_close: bool,
+    /// Floating Coolby pet size: 0=XS, 1=S, 2=M (default), 3=XL.
+    #[serde(default = "default_coolby_size")]
+    pub coolby_size: u8,
     #[serde(default)]
     pub lang: Lang,
+    /// Deleted Books/Sections/Pages kept for `TRASH_RETENTION_DAYS` days before auto-purge.
+    #[serde(default)]
+    pub trash: Vec<TrashItem>,
+}
+
+/// How long a deleted item stays recoverable in the Trash before it is purged for good.
+pub const TRASH_RETENTION_DAYS: i64 = 30;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TrashItem {
+    Page {
+        id: String,
+        book_id: String,
+        book_name: String,
+        section_id: String,
+        section_name: String,
+        page: Page,
+        trashed_at: String,
+    },
+    Section {
+        id: String,
+        book_id: String,
+        book_name: String,
+        section: Section,
+        trashed_at: String,
+    },
+    Book {
+        id: String,
+        book: Book,
+        trashed_at: String,
+    },
+}
+
+impl TrashItem {
+    pub fn id(&self) -> &str {
+        match self {
+            TrashItem::Page { id, .. } => id,
+            TrashItem::Section { id, .. } => id,
+            TrashItem::Book { id, .. } => id,
+        }
+    }
+
+    pub fn trashed_at(&self) -> &str {
+        match self {
+            TrashItem::Page { trashed_at, .. } => trashed_at,
+            TrashItem::Section { trashed_at, .. } => trashed_at,
+            TrashItem::Book { trashed_at, .. } => trashed_at,
+        }
+    }
+
+    /// Days remaining before this item is auto-purged, floored at 0.
+    pub fn days_left(&self) -> i64 {
+        let elapsed = chrono::NaiveDateTime::parse_from_str(self.trashed_at(), "%Y-%m-%d %H:%M")
+            .ok()
+            .map(|t| Local::now().naive_local().signed_duration_since(t).num_days())
+            .unwrap_or(0);
+        (TRASH_RETENTION_DAYS - elapsed).max(0)
+    }
 }
 
 fn default_dark_mode() -> bool {
@@ -40,6 +103,10 @@ fn default_dark_mode() -> bool {
 
 fn default_show_coolby() -> bool {
     true
+}
+
+fn default_coolby_size() -> u8 {
+    2 // M
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,7 +119,7 @@ pub struct Book {
 }
 
 fn default_book_color() -> String {
-    "#8B5CF6".to_string()
+    "#38BDF8".to_string()
 }
 
 pub const SECTION_ICONS: &[(&str, &str)] = &[
@@ -100,6 +167,24 @@ pub struct PageReminder {
     pub fired: bool,
 }
 
+/// Preset metadata field suggestions shown when the user chooses to add/edit metadata.
+/// None of these are stored or shown on a note unless explicitly added by the user.
+pub const PRESET_META_KEYS: &[&str] = &[
+    "Author",
+    "Lead By",
+    "Place Taken",
+    "Duration",
+    "Deadline",
+    "Reference",
+    "Tag",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteMeta {
+    pub key: String,
+    pub value: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page {
     pub id: String,
@@ -123,9 +208,38 @@ pub struct Page {
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reminder: Option<PageReminder>,
+    /// Optional user-defined dynamic metadata pairs (Author, Lead By, Place Taken, Duration,
+    /// Deadline, Reference, Tag, or any custom field). Empty unless explicitly added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meta: Vec<NoteMeta>,
     /// Decrypted plaintext kept only in memory while unlocked for the session.
     #[serde(skip)]
     pub plain: Option<String>,
+}
+
+impl Page {
+    /// Removes metadata entries with blank key or blank value so untouched placeholder rows
+    /// never linger on a note once the user closes the metadata editor.
+    /// Returns `true` if any entry was removed or trimmed.
+    pub fn prune_empty_meta(&mut self) -> bool {
+        let before = self.meta.clone();
+        self.meta.retain_mut(|m| {
+            let k = m.key.trim().to_string();
+            let v = m.value.trim().to_string();
+            m.key = k;
+            m.value = v;
+            !m.key.is_empty() && !m.value.is_empty()
+        });
+        self.meta != before
+    }
+
+    /// Count of populated metadata entries (both key and value non-empty).
+    pub fn populated_meta_count(&self) -> usize {
+        self.meta
+            .iter()
+            .filter(|m| !m.key.trim().is_empty() && !m.value.trim().is_empty())
+            .count()
+    }
 }
 
 pub fn now_stamp() -> String {
@@ -150,6 +264,7 @@ pub fn new_page(title: impl Into<String>, body: impl Into<String>) -> Page {
         archived: false,
         color: None,
         reminder: None,
+        meta: Vec::new(),
         plain: None,
     }
 }
@@ -189,7 +304,7 @@ pub fn sample_data() -> NotebookStore {
          - [x] Nikmati tampilan modern berbasis Rust yang ringan & cepat",
     );
     welcome_page.pinned = true;
-    welcome_page.color = Some("#8B5CF6".into());
+    welcome_page.color = Some("#38BDF8".into());
 
     let mut todo_page = new_page(
         "Daftar Belanja & Tugas",
@@ -205,12 +320,14 @@ pub fn sample_data() -> NotebookStore {
         dark_mode: true,
         show_coolby: true,
         coolby_float_on_close: false,
+        coolby_size: default_coolby_size(),
         lang: Lang::Id,
+        trash: Vec::new(),
         books: vec![
             Book {
                 id: new_id(),
                 name: "Buku Pribadi".into(),
-                color: "#8B5CF6".into(),
+                color: "#2DD4BF".into(),
                 sections: vec![
                     Section {
                         id: quick_sec_id.clone(),
@@ -302,10 +419,12 @@ pub fn sample_data() -> NotebookStore {
 
 impl NotebookStore {
     pub fn load(path: &Path) -> Self {
-        match fs::read_to_string(path) {
+        let mut store = match fs::read_to_string(path) {
             Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| sample_data()),
             Err(_) => sample_data(),
-        }
+        };
+        store.purge_expired_trash();
+        store
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -445,6 +564,154 @@ impl NotebookStore {
         None
     }
 
+    /// Removes items that have sat in the Trash longer than `TRASH_RETENTION_DAYS`.
+    pub fn purge_expired_trash(&mut self) {
+        self.trash.retain(|item| item.days_left() > 0);
+    }
+
+    fn ensure_book(&mut self, book_id: &str, book_name: &str) -> usize {
+        if let Some(idx) = self.books.iter().position(|b| b.id == book_id) {
+            return idx;
+        }
+        self.books.push(Book {
+            id: book_id.to_string(),
+            name: book_name.to_string(),
+            color: default_book_color(),
+            sections: Vec::new(),
+        });
+        self.books.len() - 1
+    }
+
+    fn ensure_section(&mut self, book_idx: usize, section_id: &str, section_name: &str) -> usize {
+        if let Some(idx) = self.books[book_idx]
+            .sections
+            .iter()
+            .position(|s| s.id == section_id)
+        {
+            return idx;
+        }
+        self.books[book_idx].sections.push(Section {
+            id: section_id.to_string(),
+            name: section_name.to_string(),
+            color: default_section_color(),
+            icon: None,
+            parent_id: None,
+            is_divider: false,
+            pages: Vec::new(),
+        });
+        self.books[book_idx].sections.len() - 1
+    }
+
+    /// Moves `book_id` into the Trash. Returns `true` on success.
+    pub fn trash_book(&mut self, book_id: &str) -> bool {
+        if let Some(pos) = self.books.iter().position(|b| b.id == book_id) {
+            let book = self.books.remove(pos);
+            self.trash.push(TrashItem::Book {
+                id: new_id(),
+                book,
+                trashed_at: now_stamp(),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves `section_id` (and only its own pages, not any promoted sub-sections) into the Trash.
+    pub fn trash_section(&mut self, book_id: &str, section_id: &str) -> bool {
+        let Some(book) = self.books.iter_mut().find(|b| b.id == book_id) else {
+            return false;
+        };
+        let Some(pos) = book.sections.iter().position(|s| s.id == section_id) else {
+            return false;
+        };
+        let section = book.sections.remove(pos);
+        let book_name = book.name.clone();
+        self.trash.push(TrashItem::Section {
+            id: new_id(),
+            book_id: book_id.to_string(),
+            book_name,
+            section,
+            trashed_at: now_stamp(),
+        });
+        true
+    }
+
+    /// Moves `page_id` out of `section_id` and into the Trash.
+    pub fn trash_page(&mut self, section_id: &str, page_id: &str) -> bool {
+        for book in &mut self.books {
+            if let Some(sec) = book.sections.iter_mut().find(|s| s.id == section_id) {
+                if let Some(ppos) = sec.pages.iter().position(|p| p.id == page_id) {
+                    let page = sec.pages.remove(ppos);
+                    let book_id = book.id.clone();
+                    let book_name = book.name.clone();
+                    let section_name = sec.name.clone();
+                    self.trash.push(TrashItem::Page {
+                        id: new_id(),
+                        book_id,
+                        book_name,
+                        section_id: section_id.to_string(),
+                        section_name,
+                        page,
+                        trashed_at: now_stamp(),
+                    });
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Restores a trashed item by its Trash entry id, recreating its parent Book/Section
+    /// if those were also deleted in the meantime. Returns `(book_id, section_id, page_id)` hints
+    /// for re-selecting the restored item, when applicable.
+    pub fn restore_trash_item(
+        &mut self,
+        trash_id: &str,
+    ) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        let pos = self.trash.iter().position(|i| i.id() == trash_id)?;
+        let item = self.trash.remove(pos);
+        match item {
+            TrashItem::Book { book, .. } => {
+                let bid = book.id.clone();
+                self.books.push(book);
+                Some((Some(bid), None, None))
+            }
+            TrashItem::Section {
+                book_id,
+                book_name,
+                section,
+                ..
+            } => {
+                let book_idx = self.ensure_book(&book_id, &book_name);
+                let sid = section.id.clone();
+                self.books[book_idx].sections.push(section);
+                Some((Some(book_id), Some(sid), None))
+            }
+            TrashItem::Page {
+                book_id,
+                book_name,
+                section_id,
+                section_name,
+                page,
+                ..
+            } => {
+                let book_idx = self.ensure_book(&book_id, &book_name);
+                let sec_idx = self.ensure_section(book_idx, &section_id, &section_name);
+                let pid = page.id.clone();
+                self.books[book_idx].sections[sec_idx].pages.push(page);
+                Some((Some(book_id), Some(section_id), Some(pid)))
+            }
+        }
+    }
+
+    /// Permanently removes a Trash entry by its Trash entry id.
+    pub fn purge_trash_item(&mut self, trash_id: &str) -> bool {
+        let before = self.trash.len();
+        self.trash.retain(|i| i.id() != trash_id);
+        self.trash.len() != before
+    }
+
     /// Duplicates `page_id` inside `section_id`, placing the copy right after the original.
     /// Returns the new duplicate page's ID on success.
     pub fn duplicate_page(&mut self, section_id: &str, page_id: &str) -> Option<String> {
@@ -469,6 +736,93 @@ impl NotebookStore {
             }
         }
         None
+    }
+
+    /// Swaps `page_id` with its previous (`up`) or next sibling of the same pinned status
+    /// inside `section_id`, for manual drag-free reordering. Returns `true` if it moved.
+    pub fn move_page(&mut self, section_id: &str, page_id: &str, up: bool) -> bool {
+        for book in &mut self.books {
+            if let Some(sec) = book.sections.iter_mut().find(|s| s.id == section_id) {
+                let Some(cur) = sec.pages.iter().position(|p| p.id == page_id) else {
+                    return false;
+                };
+                let pinned = sec.pages[cur].pinned;
+                let siblings: Vec<usize> = sec
+                    .pages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.pinned == pinned)
+                    .map(|(i, _)| i)
+                    .collect();
+                let Some(pos) = siblings.iter().position(|&i| i == cur) else {
+                    return false;
+                };
+                let target = if up {
+                    pos.checked_sub(1).map(|p| siblings[p])
+                } else {
+                    siblings.get(pos + 1).copied()
+                };
+                if let Some(other) = target {
+                    sec.pages.swap(cur, other);
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Swaps `section_id` with its previous (`up`) or next sibling sharing the same parent
+    /// (top-level or the same Sub-Section parent) inside `book_id`.
+    pub fn move_section(&mut self, book_id: &str, section_id: &str, up: bool) -> bool {
+        let Some(book) = self.books.iter_mut().find(|b| b.id == book_id) else {
+            return false;
+        };
+        let Some(cur) = book.sections.iter().position(|s| s.id == section_id) else {
+            return false;
+        };
+        let parent = book.sections[cur].parent_id.clone();
+        let siblings: Vec<usize> = book
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.parent_id == parent)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(pos) = siblings.iter().position(|&i| i == cur) else {
+            return false;
+        };
+        let target = if up {
+            pos.checked_sub(1).map(|p| siblings[p])
+        } else {
+            siblings.get(pos + 1).copied()
+        };
+        if let Some(other) = target {
+            book.sections.swap(cur, other);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Swaps `book_id` with its previous (`up`) or next sibling in the Books list.
+    pub fn move_book(&mut self, book_id: &str, up: bool) -> bool {
+        let Some(cur) = self.books.iter().position(|b| b.id == book_id) else {
+            return false;
+        };
+        let target = if up {
+            cur.checked_sub(1)
+        } else if cur + 1 < self.books.len() {
+            Some(cur + 1)
+        } else {
+            None
+        };
+        if let Some(other) = target {
+            self.books.swap(cur, other);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -704,7 +1058,7 @@ mod tests {
         assert!(store.books[0].sections[0].pages[0].pinned);
         assert_eq!(
             store.books[0].sections[0].pages[0].color.as_deref(),
-            Some("#8B5CF6")
+            Some("#38BDF8")
         );
 
         let json = serde_json::to_string(&store).expect("serialize");
@@ -713,5 +1067,157 @@ mod tests {
         assert!(parsed.books[0].sections.iter().any(|s| s.parent_id.is_some()));
         assert!(parsed.books[0].sections.iter().any(|s| s.is_divider));
         assert!(parsed.books[0].sections[0].pages[0].pinned);
+    }
+
+    #[test]
+    fn manual_reorder_swaps_adjacent_siblings_only() {
+        let mut store = sample_data();
+
+        // Books: swap the first two notebooks.
+        let b0 = store.books[0].id.clone();
+        let b1 = store.books[1].id.clone();
+        assert!(store.move_book(&b1, true));
+        assert_eq!(store.books[0].id, b1);
+        assert_eq!(store.books[1].id, b0);
+        // Moving the now-first book further up is a no-op.
+        assert!(!store.move_book(&b1, true));
+
+        // Sections: top-level sections reorder independently of sub-sections.
+        let bid = store.books[1].id.clone(); // "Buku Pribadi" after the swap above
+        let top_level: Vec<String> = store.books[1]
+            .sections
+            .iter()
+            .filter(|s| s.parent_id.is_none())
+            .map(|s| s.id.clone())
+            .collect();
+        let first_top = top_level[0].clone();
+        let second_top = top_level[1].clone();
+        assert!(store.move_section(&bid, &second_top, true));
+        let new_first = store.books[1]
+            .sections
+            .iter()
+            .find(|s| s.parent_id.is_none())
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(new_first, second_top);
+        assert_ne!(new_first, first_top);
+
+        // Pages: moving the only pinned page up/down among unpinned siblings is a no-op
+        // once it's already first among its own pinned group.
+        let sid = store.books[1]
+            .sections
+            .iter()
+            .find(|s| s.id == first_top || s.id == second_top)
+            .map(|s| s.id.clone())
+            .unwrap();
+        if let Some(sec) = store.books[1].sections.iter_mut().find(|s| s.id == sid) {
+            if sec.pages.len() >= 2 {
+                let p0 = sec.pages[0].id.clone();
+                let p1 = sec.pages[1].id.clone();
+                assert!(store.move_page(&sid, &p1, true));
+                let sec2 = store.books[1].sections.iter().find(|s| s.id == sid).unwrap();
+                assert_eq!(sec2.pages[0].id, p1);
+                assert_eq!(sec2.pages[1].id, p0);
+            }
+        }
+    }
+
+    #[test]
+    fn trash_page_then_restore_round_trips() {
+        let mut store = sample_data();
+        let sid = store.books[0].sections[0].id.clone();
+        let pid = store.books[0].sections[0].pages[0].id.clone();
+        let pages_before = store.books[0].sections[0].pages.len();
+
+        assert!(store.trash_page(&sid, &pid));
+        assert_eq!(store.books[0].sections[0].pages.len(), pages_before - 1);
+        assert_eq!(store.trash.len(), 1);
+
+        let trash_id = store.trash[0].id().to_string();
+        let (bid, rsid, rpid) = store.restore_trash_item(&trash_id).expect("restore");
+        assert_eq!(rpid, Some(pid.clone()));
+        assert_eq!(rsid, Some(sid.clone()));
+        assert!(bid.is_some());
+        assert!(store.trash.is_empty());
+        assert!(store.books[0].sections[0].pages.iter().any(|p| p.id == pid));
+    }
+
+    #[test]
+    fn trash_section_recreates_missing_book_on_restore() {
+        let mut store = sample_data();
+        let bid = store.books[0].id.clone();
+        let sid = store.books[0].sections[0].id.clone();
+
+        assert!(store.trash_section(&bid, &sid));
+        assert!(!store.books[0].sections.iter().any(|s| s.id == sid));
+
+        // Simulate the original book also being deleted before the section is restored.
+        store.books.retain(|b| b.id != bid);
+
+        let trash_id = store.trash[0].id().to_string();
+        let (rbid, rsid, _) = store.restore_trash_item(&trash_id).expect("restore");
+        assert_eq!(rbid, Some(bid.clone()));
+        assert_eq!(rsid, Some(sid.clone()));
+        assert!(store.books.iter().any(|b| b.id == bid));
+        assert!(store.books.iter().any(|b| b.sections.iter().any(|s| s.id == sid)));
+    }
+
+    #[test]
+    fn purge_expired_trash_removes_old_items_only() {
+        let mut store = sample_data();
+        let sid = store.books[0].sections[0].id.clone();
+        let pid = store.books[0].sections[0].pages[0].id.clone();
+        store.trash_page(&sid, &pid);
+
+        // Freshly trashed items must survive a purge.
+        store.purge_expired_trash();
+        assert_eq!(store.trash.len(), 1);
+
+        // Back-date the trashed_at stamp past the retention window, then purge again.
+        if let TrashItem::Page { trashed_at, .. } = &mut store.trash[0] {
+            *trashed_at = (Local::now() - chrono::Duration::days(TRASH_RETENTION_DAYS + 1))
+                .format("%Y-%m-%d %H:%M")
+                .to_string();
+        }
+        store.purge_expired_trash();
+        assert!(store.trash.is_empty());
+    }
+
+    #[test]
+    fn note_meta_defaults_empty_and_prunes_blank_entries() {
+        let mut page = new_page("Rapat Tim", "Catatan rapat");
+        assert!(page.meta.is_empty());
+        assert_eq!(page.populated_meta_count(), 0);
+
+        // Empty meta should be omitted from serialized JSON.
+        let json_empty = serde_json::to_string(&page).unwrap();
+        assert!(!json_empty.contains("\"meta\""));
+        let decoded_empty: Page = serde_json::from_str(&json_empty).unwrap();
+        assert!(decoded_empty.meta.is_empty());
+
+        // Add populated + blank entries and verify pruning removes only blanks.
+        page.meta.push(NoteMeta {
+            key: " Author ".into(),
+            value: " Abdul ".into(),
+        });
+        page.meta.push(NoteMeta {
+            key: "Deadline".into(),
+            value: "   ".into(),
+        });
+        page.meta.push(NoteMeta {
+            key: "Custom Field".into(),
+            value: "Jakarta".into(),
+        });
+        assert!(page.prune_empty_meta());
+        assert_eq!(page.meta.len(), 2);
+        assert_eq!(page.meta[0].key, "Author");
+        assert_eq!(page.meta[0].value, "Abdul");
+        assert_eq!(page.meta[1].key, "Custom Field");
+        assert_eq!(page.meta[1].value, "Jakarta");
+
+        let json_filled = serde_json::to_string(&page).unwrap();
+        let roundtrip: Page = serde_json::from_str(&json_filled).unwrap();
+        assert_eq!(roundtrip.meta, page.meta);
     }
 }

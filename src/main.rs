@@ -10,6 +10,7 @@ mod richtext;
 mod search;
 mod sorter;
 mod theme;
+mod tray;
 mod ubuntu;
 
 use std::collections::{HashMap, HashSet};
@@ -152,6 +153,13 @@ enum Modal {
         show_pw: bool,
         error: Option<String>,
     },
+    LockBulk {
+        target: LockBulkTarget,
+        pw1: String,
+        pw2: String,
+        show_pw: bool,
+        error: Option<String>,
+    },
     ChangePassword {
         page_id: String,
         pw1: String,
@@ -191,6 +199,9 @@ enum Modal {
     Archive {
         query: String,
     },
+    Trash {
+        query: String,
+    },
     About,
 }
 
@@ -198,7 +209,34 @@ enum DeleteTarget {
     Book(String),
     Section { book_id: String, section_id: String },
     Page { section_id: String, page_id: String },
+    PagesBulk { section_id: String, page_ids: Vec<String> },
     RemoveLock(String),
+    TrashPurge(String),
+}
+
+enum LockBulkTarget {
+    Book(String),
+    Section { book_id: String, section_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageSortMode {
+    /// Insertion order (what drag/"Move up"/"Move down" rearrange); pinned notes still float up.
+    Manual,
+    UpdatedDesc,
+    CreatedDesc,
+    TitleAsc,
+}
+
+impl PageSortMode {
+    fn label(self, lang: Lang) -> &'static str {
+        match self {
+            PageSortMode::Manual => t(lang, "Manual", "Manual"),
+            PageSortMode::UpdatedDesc => t(lang, "Terakhir diperbarui", "Last updated"),
+            PageSortMode::CreatedDesc => t(lang, "Terbaru dibuat", "Newest created"),
+            PageSortMode::TitleAsc => t(lang, "Judul (A-Z)", "Title (A-Z)"),
+        }
+    }
 }
 
 struct Toast {
@@ -227,6 +265,13 @@ struct CatatanApp {
     active_find_idx: usize,
     pending_cursor_range: Option<(usize, usize)>,
     focus_search: bool,
+    /// Set once after jumping to a note from search so the pages list scrolls it into view.
+    scroll_to_selected_page: bool,
+    /// How the current section's notes list is ordered (not persisted; resets per launch).
+    page_sort: PageSortMode,
+    /// Whether the notes list is in multi-select mode (checkbox-style bulk move/archive/delete).
+    multi_select_mode: bool,
+    selected_pages: HashSet<String>,
     sidebar_open: bool,
     collapsed_sections: HashSet<String>,
     editor_mode: EditorMode,
@@ -242,6 +287,11 @@ struct CatatanApp {
     show_checklist_card: bool,
     new_checklist_item: String,
     focus_checklist_input: bool,
+    /// Dynamic optional metadata editor state for the active note.
+    editing_meta: bool,
+    new_meta_key: String,
+    new_meta_val: String,
+    focus_meta_value_idx: Option<usize>,
     emoji_cache: emoji::EmojiCache,
     media_cache: media::MediaCache,
     claude_cfg: claude::ClaudeConfig,
@@ -328,6 +378,10 @@ impl CatatanApp {
             active_find_idx: 0,
             pending_cursor_range: None,
             focus_search: false,
+            scroll_to_selected_page: false,
+            page_sort: PageSortMode::Manual,
+            multi_select_mode: false,
+            selected_pages: HashSet::new(),
             sidebar_open: true,
             collapsed_sections: HashSet::new(),
             editor_mode: if start_rich {
@@ -351,6 +405,10 @@ impl CatatanApp {
             show_checklist_card: false,
             new_checklist_item: String::new(),
             focus_checklist_input: false,
+            editing_meta: false,
+            new_meta_key: String::new(),
+            new_meta_val: String::new(),
+            focus_meta_value_idx: None,
             emoji_cache: emoji::EmojiCache::default(),
             media_cache: media::MediaCache::default(),
             claude_cfg: if read_only_demo {
@@ -480,11 +538,22 @@ impl CatatanApp {
     }
 
     fn select_page(&mut self, page_id: Option<String>) {
+        if self.editing_meta {
+            if let Some(p) = self.current_page_mut() {
+                if p.prune_empty_meta() {
+                    self.dirty = true;
+                }
+            }
+        }
         self.selected_page = page_id;
         self.unlock_input.clear();
         self.unlock_error = None;
         self.show_checklist_card = false;
         self.new_checklist_item.clear();
+        self.editing_meta = false;
+        self.new_meta_key.clear();
+        self.new_meta_val.clear();
+        self.focus_meta_value_idx = None;
         self.editor_cursor = None;
         self.pending_cursor_pos = None;
     }
@@ -741,7 +810,7 @@ impl CatatanApp {
         });
     }
 
-    fn trigger_export_page(&mut self, ctx: &egui::Context) {
+    fn trigger_export_page(&mut self, ctx: &egui::Context, target_ext: &'static str) {
         let Some(page) = self.current_page() else {
             self.show_toast("Tidak ada halaman untuk diekspor.", true);
             return;
@@ -759,24 +828,62 @@ impl CatatanApp {
         };
         let title = page.title.clone();
         let is_html = page.is_html;
+        let meta_entries: Vec<(String, String)> = page
+            .meta
+            .iter()
+            .filter(|m| !m.key.trim().is_empty() && !m.value.trim().is_empty())
+            .map(|m| (m.key.trim().to_string(), m.value.trim().to_string()))
+            .collect();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            if let Some(path) = ubuntu::pick_export_file(&title) {
-                let ext = path
+            if let Some(mut path) = ubuntu::pick_export_file(&title, target_ext) {
+                // The save dialog's filename field can keep whichever extension the person
+                // started with instead of following the format they picked here, so force it
+                // to match — otherwise picking "PDF" could still save a plain .md file.
+                if path
                     .extension()
                     .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let final_text = if ext == "html" || ext == "htm" {
-                    richtext::to_standalone_html(&title, &content, is_html)
-                } else if ext == "txt" && (is_html || richtext::looks_like_html(&content)) {
-                    model::html_to_text(&content)
-                } else {
+                    .map(|e| !e.eq_ignore_ascii_case(target_ext))
+                    .unwrap_or(true)
+                {
+                    path.set_extension(target_ext);
+                }
+                let content_with_meta = if meta_entries.is_empty() {
                     content
+                } else if is_html || richtext::looks_like_html(&content) {
+                    let rows: String = meta_entries
+                        .iter()
+                        .map(|(k, v)| format!("<div><b>{k}:</b> {v}</div>"))
+                        .collect::<Vec<_>>()
+                        .join("");
+                    format!(
+                        "<div style=\"margin-bottom:12px;padding:8px 12px;border:1px solid #d1d5db;border-radius:6px;font-size:0.92em;\">{rows}</div>\n{content}"
+                    )
+                } else {
+                    let lines: String = meta_entries
+                        .iter()
+                        .map(|(k, v)| format!("**{k}:** {v}"))
+                        .collect::<Vec<_>>()
+                        .join("  \n");
+                    format!("{lines}\n\n---\n\n{content}")
                 };
-                let result = ubuntu::export_text(&path, &final_text);
+                let result = if target_ext == "pdf" || target_ext == "docx" {
+                    let html = richtext::to_standalone_html(&title, &content_with_meta, is_html);
+                    ubuntu::export_via_libreoffice(&html, &path, target_ext)
+                } else {
+                    let final_text = if target_ext == "html" || target_ext == "htm" {
+                        richtext::to_standalone_html(&title, &content_with_meta, is_html)
+                    } else if target_ext == "txt"
+                        && (is_html || richtext::looks_like_html(&content_with_meta))
+                    {
+                        model::html_to_text(&content_with_meta)
+                    } else {
+                        content_with_meta
+                    };
+                    ubuntu::export_text(&path, &final_text)
+                };
                 let _ = tx.send(AsyncAction::ExportedPage { path, result });
                 ctx_clone.request_repaint();
             }
@@ -1339,11 +1446,27 @@ impl eframe::App for CatatanApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.editing_meta {
+            if let Some(p) = self.current_page_mut() {
+                if p.prune_empty_meta() {
+                    self.dirty = true;
+                }
+            }
+        }
         if self.dirty && !self.read_only_demo {
             self.save_now();
         }
-        if !self.read_only_demo && self.store.show_coolby && self.store.coolby_float_on_close {
-            let _ = coolby::spawn_floating_desktop_pet();
+        // Never spawn floating Coolby when closing the app if floating is NOT active.
+        // Only stop an already-running floating Coolby if the user did not ask to keep it floating.
+        let floating_running = !self.read_only_demo
+            && (self.coolby_floating_active || coolby::is_floating_desktop_running());
+        if coolby::floating_exit_action(
+            self.read_only_demo,
+            floating_running,
+            self.store.coolby_float_on_close,
+        ) == coolby::FloatingExitAction::StopFloating
+        {
+            coolby::stop_floating_desktop_pet();
         }
     }
 }
@@ -1361,7 +1484,7 @@ impl CatatanApp {
         let mut trigger_smart_import = false;
         let mut trigger_import_files = false;
         let mut trigger_import_folder = false;
-        let mut trigger_export = false;
+        let mut trigger_export: Option<&'static str> = None;
         let mut trigger_lock = false;
         let mut trigger_relock_all = false;
         let mut trigger_remove_lock = false;
@@ -1371,6 +1494,7 @@ impl CatatanApp {
         let mut trigger_claude = false;
         let mut trigger_toggle_coolby = false;
         let mut trigger_float_coolby = false;
+        let mut set_coolby_size: Option<u8> = None;
         let mut trigger_about = false;
         let mut search_jump: Option<(String, String, String, Option<usize>)> = None;
 
@@ -1495,7 +1619,7 @@ impl CatatanApp {
                                     .inner_margin(Margin::same(10))
                                     .shadow(ctx.style().visuals.popup_shadow)
                                     .show(ui, |ui| {
-                                        let pop_w = (search_w + 150.0).clamp(380.0, 500.0);
+                                        let pop_w = (search_w + 170.0).clamp(400.0, 540.0);
                                         ui.set_width(pop_w);
                                         if hits.is_empty() {
                                             ui.label(
@@ -1511,11 +1635,11 @@ impl CatatanApp {
                                             ui.horizontal(|ui| {
                                                 let found_txt = match lang {
                                                     Lang::Id => format!(
-                                                        "Ditemukan {} catatan (judul & isi teks)",
+                                                        "Ditemukan {} catatan (judul, isi & meta)",
                                                         hits.len()
                                                     ),
                                                     Lang::En => format!(
-                                                        "Found {} notes (titles & body text)",
+                                                        "Found {} notes (titles, body & meta)",
                                                         hits.len()
                                                     ),
                                                 };
@@ -1527,10 +1651,23 @@ impl CatatanApp {
                                                 );
                                             });
                                             ui.add_space(6.0);
-                                            ScrollArea::vertical().max_height(340.0).show(
+                                            // Inside an auto-sized egui::Area, ScrollArea defaults
+                                            // `min_scrolled_height` to 64px, which collapses multi-hit
+                                            // lists to a single card. Setting it to `max_list_h` expands
+                                            // multi-result lists cleanly while still shrinking snugly
+                                            // when only 1-2 items match.
+                                            let max_list_h = (ctx.screen_rect().bottom()
+                                                - popup_pos.y
+                                                - 64.0)
+                                                .clamp(260.0, 520.0);
+                                            ScrollArea::vertical()
+                                                .id_salt("search_results_scroll")
+                                                .max_height(max_list_h)
+                                                .min_scrolled_height(max_list_h)
+                                                .show(
                                                 ui,
                                                 |ui| {
-                                                    for hit in hits.into_iter().take(25) {
+                                                    for hit in hits.into_iter().take(40) {
                                                         let card = Frame::new()
                                                             .fill(pal.bg_card)
                                                             .stroke(Stroke::new(1.0_f32, pal.border))
@@ -1634,7 +1771,7 @@ impl CatatanApp {
                             ui,
                             more_popup_id,
                             &more_resp,
-                            egui::PopupCloseBehavior::CloseOnClick,
+                            egui::PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
                                 ui.set_min_width(245.0);
                                 if ui
@@ -1646,6 +1783,7 @@ impl CatatanApp {
                                     .clicked()
                                 {
                                     trigger_ubuntu_setup = true;
+                                    ui.close_menu();
                                 }
                                 if ui
                                     .button(
@@ -1659,6 +1797,7 @@ impl CatatanApp {
                                     .clicked()
                                 {
                                     trigger_claude = true;
+                                    ui.close_menu();
                                 }
                                 ui.separator();
                                 if ui
@@ -1670,17 +1809,30 @@ impl CatatanApp {
                                     .clicked()
                                 {
                                     trigger_duplicate = true;
+                                    ui.close_menu();
                                 }
-                                if ui
-                                    .button(t(
-                                        lang,
-                                        "Ekspor halaman aktif (.html / .md / .txt)...",
-                                        "Export active page (.html / .md / .txt)...",
-                                    ))
-                                    .clicked()
-                                {
-                                    trigger_export = true;
-                                }
+                                ui.menu_button(
+                                    t(lang, "Ekspor halaman aktif...", "Export active page..."),
+                                    |ui| {
+                                        ui.set_min_width(160.0);
+                                        for (lbl_id, lbl_en, ext) in [
+                                            ("Sebagai PDF (.pdf)...", "As PDF (.pdf)...", "pdf"),
+                                            ("Sebagai Word (.docx)...", "As Word (.docx)...", "docx"),
+                                            ("Sebagai HTML (.html)...", "As HTML (.html)...", "html"),
+                                            (
+                                                "Sebagai Markdown (.md)...",
+                                                "As Markdown (.md)...",
+                                                "md",
+                                            ),
+                                            ("Sebagai Teks (.txt)...", "As Text (.txt)...", "txt"),
+                                        ] {
+                                            if ui.button(t(lang, lbl_id, lbl_en)).clicked() {
+                                                trigger_export = Some(ext);
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    },
+                                );
                                 if ui
                                     .button(t(
                                         lang,
@@ -1690,6 +1842,7 @@ impl CatatanApp {
                                     .clicked()
                                 {
                                     trigger_relock_all = true;
+                                    ui.close_menu();
                                 }
                                 if current_locked && current_unlocked {
                                     if ui
@@ -1701,6 +1854,7 @@ impl CatatanApp {
                                         .clicked()
                                     {
                                         trigger_change_pw = true;
+                                        ui.close_menu();
                                     }
                                     if ui
                                         .button(
@@ -1714,6 +1868,7 @@ impl CatatanApp {
                                         .clicked()
                                     {
                                         trigger_remove_lock = true;
+                                        ui.close_menu();
                                     }
                                 }
                                 ui.separator();
@@ -1732,20 +1887,44 @@ impl CatatanApp {
                                 };
                                 if ui.button(coolby_lbl).clicked() {
                                     trigger_toggle_coolby = true;
+                                    ui.close_menu();
                                 }
-                                if ui
-                                    .button(
-                                        RichText::new(t(
-                                            lang,
-                                            "Melayangkan Coolby di Desktop (Always on Top)",
-                                            "Float Coolby on Desktop (Always on Top)",
-                                        ))
-                                        .color(pal.emerald),
+                                let float_lbl = if self.coolby_floating_active {
+                                    t(
+                                        lang,
+                                        "Hentikan Coolby Mengambang",
+                                        "Stop Floating Coolby",
                                     )
+                                } else {
+                                    t(
+                                        lang,
+                                        "Melayangkan Coolby di Desktop (Always on Top)",
+                                        "Float Coolby on Desktop (Always on Top)",
+                                    )
+                                };
+                                if ui
+                                    .button(RichText::new(float_lbl).color(pal.emerald))
                                     .clicked()
                                 {
                                     trigger_float_coolby = true;
+                                    ui.close_menu();
                                 }
+                                ui.menu_button(t(lang, "Ukuran Coolby...", "Coolby size..."), |ui| {
+                                    ui.set_min_width(150.0);
+                                    for (idx, lbl) in tray::SIZE_LABELS_ID.iter().enumerate() {
+                                        let lbl = t(lang, lbl, tray::SIZE_LABELS_EN[idx]);
+                                        let is_cur = self.store.coolby_size == idx as u8;
+                                        let text = if is_cur {
+                                            format!("{lbl}  *")
+                                        } else {
+                                            lbl.to_string()
+                                        };
+                                        if ui.button(text).clicked() {
+                                            set_coolby_size = Some(idx as u8);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
                                 ui.separator();
                                 if ui
                                     .button(t(
@@ -1756,6 +1935,7 @@ impl CatatanApp {
                                     .clicked()
                                 {
                                     trigger_about = true;
+                                    ui.close_menu();
                                 }
                             },
                         );
@@ -1992,16 +2172,28 @@ impl CatatanApp {
             );
         }
         if trigger_float_coolby {
-            coolby::spawn_floating_desktop_pet();
-            self.coolby_floating_active = true;
+            self.coolby_floating_active = coolby::toggle_floating_desktop_pet();
             self.show_toast(
-                t(
-                    self.store.lang,
-                    "Coolby melayang Always-on-Top di desktop Ubuntu!",
-                    "Coolby is now floating Always-on-Top on your desktop!",
-                ),
+                if self.coolby_floating_active {
+                    t(
+                        self.store.lang,
+                        "Coolby melayang Always-on-Top di desktop Ubuntu! Cek system tray.",
+                        "Coolby is now floating Always-on-Top on your desktop! Check your system tray.",
+                    )
+                } else {
+                    t(
+                        self.store.lang,
+                        "Coolby mengambang dihentikan.",
+                        "Floating Coolby stopped.",
+                    )
+                },
                 false,
             );
+        }
+        if let Some(size) = set_coolby_size {
+            self.store.coolby_size = size;
+            self.dirty = true;
+            self.save_now();
         }
         if trigger_new_page {
             self.add_new_page();
@@ -2019,8 +2211,8 @@ impl CatatanApp {
         if trigger_import_folder {
             self.trigger_import_folder(ctx);
         }
-        if trigger_export {
-            self.trigger_export_page(ctx);
+        if let Some(ext) = trigger_export {
+            self.trigger_export_page(ctx, ext);
         }
         if trigger_lock {
             self.toggle_lock_current();
@@ -2084,6 +2276,17 @@ impl CatatanApp {
         }
         if let Some((bid, sid, pid, first_char)) = search_jump {
             let active_q = self.search_query.trim().to_string();
+            // Expand the parent section in the sidebar tree if the target is a sub-section.
+            if let Some(parent_id) = self
+                .store
+                .books
+                .iter()
+                .find(|b| b.id == bid)
+                .and_then(|b| b.sections.iter().find(|s| s.id == sid))
+                .and_then(|s| s.parent_id.clone())
+            {
+                self.collapsed_sections.remove(&parent_id);
+            }
             self.selected_book = Some(bid);
             self.selected_section = Some(sid);
             self.select_page(Some(pid));
@@ -2098,6 +2301,7 @@ impl CatatanApp {
                 self.pending_cursor_range = Some((ch_pos, ch_pos + len));
             }
             self.search_query.clear();
+            self.scroll_to_selected_page = true;
         }
     }
 
@@ -2114,6 +2318,8 @@ impl CatatanApp {
         let mut drop_page_to_section: Option<(String, String)> = None;
         let mut drop_section_to_book: Option<String> = None;
         let mut start_drag_section: Option<(String, String, String)> = None;
+        let mut move_book_dir: Option<(String, bool)> = None;
+        let mut move_section_dir: Option<(String, bool)> = None;
 
         let pointer_pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
         let pointer_released = ctx.input(|i| i.pointer.any_released());
@@ -2141,6 +2347,7 @@ impl CatatanApp {
             .flat_map(|s| s.pages.iter())
             .filter(|p| p.archived)
             .count();
+        let trash_count: usize = self.store.trash.len();
 
         // (id, name, color, icon, active_page_count, parent_id, is_divider)
         let sections_snapshot: Vec<(
@@ -2300,6 +2507,38 @@ impl CatatanApp {
                                     trigger_import_folder = true;
                                     ui.close_menu();
                                 }
+                                if ui
+                                    .button(t(
+                                        lang,
+                                        "Kunci seluruh buku ini...",
+                                        "Lock this entire notebook...",
+                                    ))
+                                    .clicked()
+                                {
+                                    open_modal = Some(Modal::LockBulk {
+                                        target: LockBulkTarget::Book(bid.clone()),
+                                        pw1: String::new(),
+                                        pw2: String::new(),
+                                        show_pw: false,
+                                        error: None,
+                                    });
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(t(lang, "Pindahkan ke atas", "Move up"))
+                                    .clicked()
+                                {
+                                    move_book_dir = Some((bid.clone(), true));
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(t(lang, "Pindahkan ke bawah", "Move down"))
+                                    .clicked()
+                                {
+                                    move_book_dir = Some((bid.clone(), false));
+                                    ui.close_menu();
+                                }
                                 ui.separator();
                                 if ui
                                     .button(
@@ -2398,7 +2637,11 @@ impl CatatanApp {
 
                 ui.add_space(6.0);
 
-                let bottom_reserve = 148.0;
+                // Reserve space for everything below the sections list: separator, the Coolby
+                // card, the Archive row, and the Trash row — so the scroll area never claims
+                // more height than is actually left, which used to make the last row bleed
+                // into the fixed block underneath it.
+                let bottom_reserve = 192.0;
                 let sec_height = (ui.available_height() - bottom_reserve).max(96.0);
                 ScrollArea::vertical()
                     .id_salt("sections_scroll")
@@ -2588,6 +2831,44 @@ impl CatatanApp {
                                     import_into_section = Some(sid.clone());
                                     ui.close_menu();
                                 }
+                                if !*is_div
+                                    && ui
+                                        .button(t(
+                                            lang,
+                                            "Kunci seluruh bagian ini...",
+                                            "Lock this entire section...",
+                                        ))
+                                        .clicked()
+                                {
+                                    if let Some(bid) = &current_book_id {
+                                        open_modal = Some(Modal::LockBulk {
+                                            target: LockBulkTarget::Section {
+                                                book_id: bid.clone(),
+                                                section_id: sid.clone(),
+                                            },
+                                            pw1: String::new(),
+                                            pw2: String::new(),
+                                            show_pw: false,
+                                            error: None,
+                                        });
+                                    }
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(t(lang, "Pindahkan ke atas", "Move up"))
+                                    .clicked()
+                                {
+                                    move_section_dir = Some((sid.clone(), true));
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(t(lang, "Pindahkan ke bawah", "Move down"))
+                                    .clicked()
+                                {
+                                    move_section_dir = Some((sid.clone(), false));
+                                    ui.close_menu();
+                                }
                                 ui.separator();
                                 if ui
                                     .button(
@@ -2624,6 +2905,7 @@ impl CatatanApp {
                 // Bottom Sidebar Footer: Coolby Assistant Card + Pengaturan (Settings) gear menu!
                 let mut open_coolby_panel = false;
                 let mut trigger_float_coolby_sb = false;
+                let mut set_coolby_size_sb: Option<u8> = None;
                 let mut toggle_lang_sb = false;
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     // Pengaturan / Settings gear button with clean borderless look matching reference
@@ -2697,20 +2979,49 @@ impl CatatanApp {
                                         toggle_lang_sb = true;
                                         ui.close_menu();
                                     }
-                                    if ui
-                                        .button(
-                                            RichText::new(t(
-                                                lang,
-                                                "Melayangkan Coolby Always-on-Top",
-                                                "Float Coolby Always-on-Top",
-                                            ))
-                                            .color(pal.emerald),
+                                    let float_lbl_sb = if self.coolby_floating_active {
+                                        t(
+                                            lang,
+                                            "Hentikan Coolby Mengambang",
+                                            "Stop Floating Coolby",
                                         )
+                                    } else {
+                                        t(
+                                            lang,
+                                            "Melayangkan Coolby Always-on-Top",
+                                            "Float Coolby Always-on-Top",
+                                        )
+                                    };
+                                    if ui
+                                        .button(RichText::new(float_lbl_sb).color(pal.emerald))
                                         .clicked()
                                     {
                                         trigger_float_coolby_sb = true;
                                         ui.close_menu();
                                     }
+                                    ui.menu_button(
+                                        t(lang, "Ukuran Coolby...", "Coolby size..."),
+                                        |ui| {
+                                            ui.set_min_width(150.0);
+                                            for (idx, lbl) in
+                                                tray::SIZE_LABELS_ID.iter().enumerate()
+                                            {
+                                                let lbl =
+                                                    t(lang, lbl, tray::SIZE_LABELS_EN[idx]);
+                                                let is_cur =
+                                                    self.store.coolby_size == idx as u8;
+                                                let text = if is_cur {
+                                                    format!("{lbl}  *")
+                                                } else {
+                                                    lbl.to_string()
+                                                };
+                                                if ui.button(text).clicked() {
+                                                    set_coolby_size_sb = Some(idx as u8);
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        },
+                                    );
                                     ui.separator();
                                     if ui
                                         .button(t(
@@ -2854,6 +3165,61 @@ impl CatatanApp {
                             query: String::new(),
                         });
                     }
+
+                    ui.add_space(2.0);
+
+                    // Sleek Trash (Sampah) row — deleted Books/Sections/Pages recoverable for 30 days
+                    let trash_w = ui.available_width();
+                    let (trash_rect, trash_resp) =
+                        ui.allocate_exact_size(Vec2::new(trash_w, 32.0), Sense::click());
+                    let trash_bg = if trash_resp.hovered() {
+                        pal.bg_card_hover
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter()
+                        .rect_filled(trash_rect, CornerRadius::same(9), trash_bg);
+                    let trash_ic = Rect::from_center_size(
+                        Pos2::new(trash_rect.left() + 17.0, trash_rect.center().y),
+                        Vec2::splat(14.0),
+                    );
+                    draw_trash_icon(ui.painter(), trash_ic, pal.text_secondary);
+                    ui.painter().text(
+                        Pos2::new(trash_rect.left() + 31.0, trash_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        t(lang, "Sampah", "Trash"),
+                        FontId::proportional(12.8),
+                        pal.text_secondary,
+                    );
+                    let trash_badge_r = Rect::from_center_size(
+                        Pos2::new(trash_rect.right() - 18.0, trash_rect.center().y),
+                        Vec2::new(22.0, 18.0),
+                    );
+                    ui.painter()
+                        .rect_filled(trash_badge_r, CornerRadius::same(9), pal.bg_input);
+                    ui.painter().text(
+                        trash_badge_r.center(),
+                        Align2::CENTER_CENTER,
+                        trash_count.to_string(),
+                        FontId::proportional(11.0),
+                        if trash_count > 0 {
+                            pal.danger
+                        } else {
+                            pal.text_muted
+                        },
+                    );
+                    if trash_resp
+                        .on_hover_text(t(
+                            lang,
+                            "Pulihkan atau hapus permanen item yang dihapus (30 hari)",
+                            "Restore or permanently delete removed items (30 days)",
+                        ))
+                        .clicked()
+                    {
+                        open_modal = Some(Modal::Trash {
+                            query: String::new(),
+                        });
+                    }
                 });
 
                 if open_coolby_panel {
@@ -2861,16 +3227,24 @@ impl CatatanApp {
                     self.coolby.panel_open = !self.coolby.panel_open;
                 }
                 if trigger_float_coolby_sb {
-                    coolby::spawn_floating_desktop_pet();
-                    self.coolby_floating_active = true;
+                    self.coolby_floating_active = coolby::toggle_floating_desktop_pet();
                     self.show_toast(
-                        t(
-                            lang,
-                            "Coolby melayang Always-on-Top di desktop Ubuntu!",
-                            "Coolby is now floating Always-on-Top on your desktop!",
-                        ),
+                        if self.coolby_floating_active {
+                            t(
+                                lang,
+                                "Coolby melayang Always-on-Top di desktop Ubuntu! Cek system tray.",
+                                "Coolby is now floating Always-on-Top on your desktop! Check your system tray.",
+                            )
+                        } else {
+                            t(lang, "Coolby mengambang dihentikan.", "Floating Coolby stopped.")
+                        },
                         false,
                     );
+                }
+                if let Some(size) = set_coolby_size_sb {
+                    self.store.coolby_size = size;
+                    self.dirty = true;
+                    self.save_now();
                 }
                 if toggle_lang_sb {
                     self.store.lang = self.store.lang.toggle();
@@ -2888,6 +3262,20 @@ impl CatatanApp {
             if let Some(b) = self.store.books.iter_mut().find(|b| b.id == bid) {
                 if let Some(s) = b.sections.iter_mut().find(|s| s.id == sid) {
                     s.parent_id = None;
+                    self.dirty = true;
+                    self.save_now();
+                }
+            }
+        }
+        if let Some((bid, up)) = move_book_dir {
+            if self.store.move_book(&bid, up) {
+                self.dirty = true;
+                self.save_now();
+            }
+        }
+        if let Some((sid, up)) = move_section_dir {
+            if let Some(bid) = current_book_id.clone() {
+                if self.store.move_section(&bid, &sid, up) {
                     self.dirty = true;
                     self.save_now();
                 }
@@ -2984,6 +3372,11 @@ impl CatatanApp {
         let mut set_color_page: Option<(String, String, Option<String>)> = None;
         let mut start_drag_page: Option<(String, String, String)> = None;
         let mut menu_move_page: Option<(String, String, String, String)> = None;
+        let mut move_page_dir: Option<(String, String, bool)> = None;
+        let mut toggle_select_page: Option<String> = None;
+        let mut bulk_archive = false;
+        let mut bulk_delete = false;
+        let mut bulk_move: Option<(String, String)> = None;
 
         let all_destinations: Vec<(String, String, Vec<(String, String, bool)>)> = self
             .store
@@ -3009,8 +3402,18 @@ impl CatatanApp {
         });
 
         // (id, title, preview, date, locked, unlocked, pinned, color_opt)
-        let mut pages_snapshot: Vec<(String, String, String, String, bool, bool, bool, Option<String>)> =
-            self.current_section()
+        let mut pages_snapshot: Vec<(
+            String,
+            String,
+            String,
+            String,
+            bool,
+            bool,
+            bool,
+            Option<String>,
+            String,
+            String,
+        )> = self.current_section()
                 .map(|s| {
                     s.pages
                         .iter()
@@ -3043,6 +3446,8 @@ impl CatatanApp {
                                 .filter(|r| !r.fired)
                                 .map(|r| format!("  •  {} {}", t(lang, "Pengingat", "Reminder"), r.at))
                                 .unwrap_or_default();
+                            let updated_or_created =
+                                p.updated.clone().unwrap_or_else(|| p.created.clone());
                             (
                                 p.id.clone(),
                                 if p.title.trim().is_empty() {
@@ -3056,13 +3461,24 @@ impl CatatanApp {
                                 unlocked,
                                 p.pinned,
                                 p.color.clone(),
+                                p.created.clone(),
+                                updated_or_created,
                             )
                         })
                         .collect()
                 })
                 .unwrap_or_default();
 
-        // Pinned notes always float cleanly to the top while keeping original relative order!
+        // Apply the chosen sort (Manual keeps insertion order as-is), then always float
+        // pinned notes to the top on top of whatever ordering was just chosen.
+        match self.page_sort {
+            PageSortMode::Manual => {}
+            PageSortMode::UpdatedDesc => pages_snapshot.sort_by(|a, b| b.9.cmp(&a.9)),
+            PageSortMode::CreatedDesc => pages_snapshot.sort_by(|a, b| b.8.cmp(&a.8)),
+            PageSortMode::TitleAsc => {
+                pages_snapshot.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+            }
+        }
         pages_snapshot.sort_by_key(|p| !p.6);
 
         egui::SidePanel::left("pages_list_panel")
@@ -3114,8 +3530,123 @@ impl CatatanApp {
                     });
                 });
 
+                // Select & Sort controls get their own row (and wrap if the panel is narrow)
+                // so they never fight the title row above for space and overlap it.
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let select_btn = egui::Button::new(
+                        RichText::new(if self.multi_select_mode {
+                            t(lang, "Batal Pilih", "Cancel select")
+                        } else {
+                            t(lang, "Pilih", "Select")
+                        })
+                        .size(11.0)
+                        .color(if self.multi_select_mode {
+                            pal.accent
+                        } else {
+                            pal.text_secondary
+                        }),
+                    )
+                    .fill(if self.multi_select_mode {
+                        pal.accent_soft
+                    } else {
+                        pal.bg_card
+                    })
+                    .stroke(Stroke::new(1.0_f32, pal.border));
+                    if ui.add(select_btn).clicked() {
+                        self.multi_select_mode = !self.multi_select_mode;
+                        self.selected_pages.clear();
+                    }
+                    ui.menu_button(
+                        RichText::new(format!(
+                            "{} {}",
+                            t(lang, "Urutkan:", "Sort:"),
+                            self.page_sort.label(lang)
+                        ))
+                        .size(11.0)
+                        .color(pal.text_secondary),
+                        |ui| {
+                            ui.set_min_width(150.0);
+                            for mode in [
+                                PageSortMode::Manual,
+                                PageSortMode::UpdatedDesc,
+                                PageSortMode::CreatedDesc,
+                                PageSortMode::TitleAsc,
+                            ] {
+                                let is_cur = self.page_sort == mode;
+                                let lbl = if is_cur {
+                                    format!("{}  *", mode.label(lang))
+                                } else {
+                                    mode.label(lang).to_string()
+                                };
+                                if ui.button(lbl).clicked() {
+                                    self.page_sort = mode;
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    );
+                });
+
+                if self.multi_select_mode && !self.selected_pages.is_empty() {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(pal.accent_soft)
+                        .stroke(Stroke::new(1.0_f32, pal.accent))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(match lang {
+                                        Lang::Id => format!("{} dipilih", self.selected_pages.len()),
+                                        Lang::En => format!("{} selected", self.selected_pages.len()),
+                                    })
+                                    .size(12.0)
+                                    .strong()
+                                    .color(pal.accent),
+                                );
+                                ui.menu_button(t(lang, "Pindahkan...", "Move..."), |ui| {
+                                    ui.set_min_width(190.0);
+                                    for (bid, bname, secs) in &all_destinations {
+                                        ui.label(
+                                            RichText::new(bname)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(pal.text_muted),
+                                        );
+                                        for (sid, sname, is_sub) in secs {
+                                            let prefix = if *is_sub { "    └ " } else { "  " };
+                                            if ui.button(format!("{prefix}{sname}")).clicked() {
+                                                bulk_move = Some((bid.clone(), sid.clone()));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                                if ui.button(t(lang, "Arsipkan", "Archive")).clicked() {
+                                    bulk_archive = true;
+                                }
+                                if ui
+                                    .button(
+                                        RichText::new(t(lang, "Hapus...", "Delete...")).color(pal.danger),
+                                    )
+                                    .clicked()
+                                {
+                                    bulk_delete = true;
+                                }
+                                if ui.button(t(lang, "Batal", "Clear")).clicked() {
+                                    self.selected_pages.clear();
+                                }
+                            });
+                        });
+                }
+
                 ui.add_space(10.0);
 
+                let should_scroll_to_active = std::mem::take(&mut self.scroll_to_selected_page);
                 ScrollArea::vertical()
                     .id_salt("pages_scroll")
                     .show(ui, |ui| {
@@ -3146,10 +3677,14 @@ impl CatatanApp {
                             return;
                         }
 
-                        for (pid, title, preview, date, locked, unlocked, pinned, note_col_hex) in
+                        for (pid, title, preview, date, locked, unlocked, pinned, note_col_hex, _, _) in
                             &pages_snapshot
                         {
-                            let active = self.selected_page.as_deref() == Some(pid.as_str());
+                            let active = if self.multi_select_mode {
+                                self.selected_pages.contains(pid)
+                            } else {
+                                self.selected_page.as_deref() == Some(pid.as_str())
+                            };
                             let is_being_dragged = dragged_pid.as_deref() == Some(pid.as_str());
                             let note_color = note_col_hex.as_deref().map(parse_hex);
                             let resp = page_card(
@@ -3165,7 +3700,14 @@ impl CatatanApp {
                                 active,
                                 is_being_dragged,
                             );
-                            if resp.drag_started() {
+                            if active && !self.multi_select_mode && should_scroll_to_active {
+                                resp.scroll_to_me(Some(Align::Center));
+                            }
+                            if self.multi_select_mode {
+                                if resp.clicked() {
+                                    toggle_select_page = Some(pid.clone());
+                                }
+                            } else if resp.drag_started() {
                                 if let Some((sid, _, _, _)) = &sec_info {
                                     start_drag_page =
                                         Some((sid.clone(), pid.clone(), title.clone()));
@@ -3278,6 +3820,25 @@ impl CatatanApp {
                                         archive_page = Some((cur_sid.clone(), pid.clone()));
                                         ui.close_menu();
                                     }
+                                    if self.page_sort == PageSortMode::Manual {
+                                        ui.separator();
+                                        if ui
+                                            .button(t(lang, "Pindahkan ke atas", "Move up"))
+                                            .clicked()
+                                        {
+                                            move_page_dir =
+                                                Some((cur_sid.clone(), pid.clone(), true));
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(t(lang, "Pindahkan ke bawah", "Move down"))
+                                            .clicked()
+                                        {
+                                            move_page_dir =
+                                                Some((cur_sid.clone(), pid.clone(), false));
+                                            ui.close_menu();
+                                        }
+                                    }
                                 }
                                 if !locked {
                                     if ui
@@ -3320,6 +3881,94 @@ impl CatatanApp {
                     });
             });
 
+        if let Some((sid, pid, up)) = move_page_dir {
+            if self.store.move_page(&sid, &pid, up) {
+                self.dirty = true;
+                self.save_now();
+            }
+        }
+        if let Some(pid) = toggle_select_page {
+            if !self.selected_pages.remove(&pid) {
+                self.selected_pages.insert(pid);
+            }
+        }
+        if let Some((to_bid, to_sid)) = bulk_move {
+            if let Some((from_sid, _, _, _)) = &sec_info {
+                let from_sid = from_sid.clone();
+                let ids: Vec<String> = self.selected_pages.iter().cloned().collect();
+                let mut moved = 0usize;
+                for pid in &ids {
+                    if self
+                        .store
+                        .move_page_to_section(&from_sid, pid, &to_bid, &to_sid)
+                        .is_some()
+                    {
+                        moved += 1;
+                    }
+                }
+                self.selected_pages.clear();
+                self.dirty = true;
+                self.save_now();
+                self.show_toast(
+                    match lang {
+                        Lang::Id => format!("{moved} catatan dipindahkan."),
+                        Lang::En => format!("{moved} note(s) moved."),
+                    },
+                    false,
+                );
+            }
+        }
+        if bulk_archive {
+            if let Some((sid, _, _, _)) = &sec_info {
+                let mut archived = 0usize;
+                if let Some(b) = self
+                    .store
+                    .books
+                    .iter_mut()
+                    .find(|b| b.sections.iter().any(|s| s.id == *sid))
+                {
+                    if let Some(s) = b.sections.iter_mut().find(|s| s.id == *sid) {
+                        for p in s.pages.iter_mut() {
+                            if self.selected_pages.contains(&p.id) {
+                                p.archived = true;
+                                archived += 1;
+                            }
+                        }
+                    }
+                }
+                self.selected_pages.clear();
+                self.dirty = true;
+                self.save_now();
+                self.show_toast(
+                    match lang {
+                        Lang::Id => format!("{archived} catatan diarsipkan."),
+                        Lang::En => format!("{archived} note(s) archived."),
+                    },
+                    false,
+                );
+            }
+        }
+        if bulk_delete {
+            if let Some((sid, _, _, _)) = &sec_info {
+                let ids: Vec<String> = self.selected_pages.iter().cloned().collect();
+                let n = ids.len();
+                open_modal = Some(Modal::ConfirmDelete {
+                    title: t(lang, "Hapus Catatan Terpilih", "Delete Selected Notes").into(),
+                    message: match lang {
+                        Lang::Id => format!(
+                            "Pindahkan {n} catatan terpilih ke Sampah? Bisa dipulihkan selama 30 hari."
+                        ),
+                        Lang::En => format!(
+                            "Move {n} selected note(s) to Trash? They can be restored within 30 days."
+                        ),
+                    },
+                    target: DeleteTarget::PagesBulk {
+                        section_id: sid.clone(),
+                        page_ids: ids,
+                    },
+                });
+            }
+        }
         if let Some((sid, pid)) = archive_page {
             let mut archived_ok = false;
             let mut next_pid = None;
@@ -3478,6 +4127,24 @@ impl CatatanApp {
 
         let mut format_insert: Option<EditorInsert> = self.pending_shortcut_format.take();
         let mut trigger_archive_active = false;
+        // (from_section_id, page_id, to_book_id, to_section_id) — Move to... while the note is open
+        let mut menu_move_page_ed: Option<(String, String, String, String)> = None;
+        let move_destinations: Vec<(String, String, Vec<(String, String, bool)>)> = self
+            .store
+            .books
+            .iter()
+            .map(|b| {
+                (
+                    b.id.clone(),
+                    b.name.clone(),
+                    b.sections
+                        .iter()
+                        .filter(|s| !s.is_divider)
+                        .map(|s| (s.id.clone(), s.name.clone(), s.parent_id.is_some()))
+                        .collect(),
+                )
+            })
+            .collect();
         let mut trigger_undo = false;
         let mut trigger_redo = false;
         let mut do_unlock = false;
@@ -4415,7 +5082,23 @@ impl CatatanApp {
 
                                     ui.add_space(6.0);
 
-                                    // Distinct Metadata row with crisp vector calendar & clock icons
+                                    // Distinct Metadata row with crisp vector calendar & clock icons.
+                                    // Set `interact_size.y` to the exact pill height before entering
+                                    // `horizontal_wrapped` so icons, timestamps, and every pill button
+                                    // share the exact same vertical midline.
+                                    ui.scope(|ui| {
+                                        const META_ROW_H: f32 = 26.0;
+                                        ui.spacing_mut().interact_size.y = META_ROW_H;
+                                        ui.spacing_mut().button_padding = Vec2::new(11.0, 5.0);
+                                        ui.visuals_mut().widgets.inactive.corner_radius =
+                                            CornerRadius::same(10);
+                                        ui.visuals_mut().widgets.hovered.corner_radius =
+                                            CornerRadius::same(10);
+                                        ui.visuals_mut().widgets.active.corner_radius =
+                                            CornerRadius::same(10);
+                                        ui.visuals_mut().widgets.open.corner_radius =
+                                            CornerRadius::same(10);
+
                                     ui.horizontal_wrapped(|ui| {
                                         let (cal_r, _) = ui.allocate_exact_size(
                                             Vec2::splat(13.0),
@@ -4478,7 +5161,8 @@ impl CatatanApp {
                                             1.0_f32,
                                             if is_pinned { pal.amber } else { pal.border },
                                         ))
-                                        .corner_radius(CornerRadius::same(10));
+                                        .corner_radius(CornerRadius::same(10))
+                                        .min_size(Vec2::new(0.0, META_ROW_H));
                                         if ui
                                             .add(pin_btn)
                                             .on_hover_text(t(
@@ -4490,6 +5174,50 @@ impl CatatanApp {
                                         {
                                             page.pinned = !page.pinned;
                                             page_edited = true;
+                                        }
+
+                                        // Move to... while the note is open (no need to go back
+                                        // to the sidebar and drag it to the target section).
+                                        if let Some(cur_sid) = self.selected_section.clone() {
+                                            ui.menu_button(
+                                                RichText::new(t(lang, "Pindahkan...", "Move to..."))
+                                                    .size(11.5)
+                                                    .color(pal.text_secondary),
+                                                |ui| {
+                                                    ui.set_min_width(190.0);
+                                                    for (bid, bname, secs) in &move_destinations {
+                                                        ui.label(
+                                                            RichText::new(bname)
+                                                                .size(11.0)
+                                                                .strong()
+                                                                .color(pal.text_muted),
+                                                        );
+                                                        for (sid, sname, is_sub) in secs {
+                                                            let same = *sid == cur_sid;
+                                                            let prefix =
+                                                                if *is_sub { "    └ " } else { "  " };
+                                                            if ui
+                                                                .add_enabled(
+                                                                    !same,
+                                                                    egui::Button::new(format!(
+                                                                        "{prefix}{sname}"
+                                                                    )),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                menu_move_page_ed = Some((
+                                                                    cur_sid.clone(),
+                                                                    pid.clone(),
+                                                                    bid.clone(),
+                                                                    sid.clone(),
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                        }
+                                                        ui.add_space(4.0);
+                                                    }
+                                                },
+                                            );
                                         }
 
                                         // 1-Click Note Color swatch picker menu
@@ -4554,7 +5282,8 @@ impl CatatanApp {
                                         )
                                         .fill(pal.bg_card)
                                         .stroke(Stroke::new(1.0_f32, pal.border))
-                                        .corner_radius(CornerRadius::same(10));
+                                        .corner_radius(CornerRadius::same(10))
+                                        .min_size(Vec2::new(0.0, META_ROW_H));
                                         if ui
                                             .add(arch_btn)
                                             .on_hover_text(t(
@@ -4565,6 +5294,67 @@ impl CatatanApp {
                                             .clicked()
                                         {
                                             trigger_archive_active = true;
+                                        }
+
+                                        // 1-Click Dynamic Metadata toggle pill (+ Meta / Meta (N))
+                                        let meta_count = page.populated_meta_count();
+                                        let meta_lbl = if meta_count > 0 {
+                                            format!("Meta ({meta_count})")
+                                        } else {
+                                            "+ Meta".to_string()
+                                        };
+                                        let meta_active = self.editing_meta;
+                                        let meta_btn = egui::Button::new(
+                                            RichText::new(meta_lbl).size(11.5).color(
+                                                if meta_active || meta_count > 0 {
+                                                    pal.accent
+                                                } else {
+                                                    pal.text_secondary
+                                                },
+                                            ),
+                                        )
+                                        .fill(if meta_active {
+                                            pal.accent_soft
+                                        } else {
+                                            pal.bg_card
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            if meta_active { pal.accent } else { pal.border },
+                                        ))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .min_size(Vec2::new(0.0, META_ROW_H));
+                                        if ui
+                                            .add(meta_btn)
+                                            .on_hover_text(t(
+                                                lang,
+                                                "Tambah atau edit metadata catatan (Author, Lead By, Deadline, Tag, dll.)",
+                                                "Add or edit note metadata (Author, Lead By, Deadline, Tag, etc.)",
+                                            ))
+                                            .clicked()
+                                        {
+                                            if self.editing_meta {
+                                                let k = self.new_meta_key.trim().to_string();
+                                                let v = self.new_meta_val.trim().to_string();
+                                                if !k.is_empty() && !v.is_empty() {
+                                                    page.meta.push(model::NoteMeta {
+                                                        key: k,
+                                                        value: v,
+                                                    });
+                                                    page.updated = Some(model::now_stamp());
+                                                    page_edited = true;
+                                                }
+                                                if page.prune_empty_meta() {
+                                                    page.updated = Some(model::now_stamp());
+                                                    page_edited = true;
+                                                }
+                                                self.editing_meta = false;
+                                                self.new_meta_key.clear();
+                                                self.new_meta_val.clear();
+                                                self.focus_meta_value_idx = None;
+                                            } else {
+                                                self.editing_meta = true;
+                                            }
                                         }
 
                                         if let Some(rem) = &reminder {
@@ -4596,7 +5386,8 @@ impl CatatanApp {
                                                 1.0_f32,
                                                 if rem.fired { pal.border } else { pal.amber },
                                             ))
-                                            .corner_radius(CornerRadius::same(10));
+                                            .corner_radius(CornerRadius::same(10))
+                                            .min_size(Vec2::new(0.0, META_ROW_H));
                                             if ui.add(rem_pill).clicked() {
                                                 trigger_open_reminder = true;
                                             }
@@ -4694,6 +5485,408 @@ impl CatatanApp {
                                             }
                                         }
                                     });
+                                    });
+
+                                    // Dynamic Optional Note Metadata:
+                                    // - Hidden completely when empty and not editing (zero clutter!)
+                                    // - Displays compact clickable chips when populated
+                                    // - Expands an inline editor when the user clicks "+ Meta" / "Meta (N)"
+                                    if self.editing_meta {
+                                        ui.add_space(8.0);
+                                        Frame::new()
+                                            .fill(pal.bg_card)
+                                            .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::symmetric(12, 10))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(t(
+                                                            lang,
+                                                            "Metadata Catatan",
+                                                            "Note Metadata",
+                                                        ))
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(pal.text_primary),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(t(
+                                                            lang,
+                                                            "• Hanya field yang ditambahkan di sini yang disimpan",
+                                                            "• Only fields added here are stored on this note",
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(pal.text_muted),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            let done_btn = egui::Button::new(
+                                                                RichText::new(t(
+                                                                    lang,
+                                                                    "Selesai",
+                                                                    "Done",
+                                                                ))
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(pal.accent),
+                                                            )
+                                                            .fill(pal.accent_soft)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                pal.accent,
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(8));
+                                                            if ui.add(done_btn).clicked() {
+                                                                let k = self
+                                                                    .new_meta_key
+                                                                    .trim()
+                                                                    .to_string();
+                                                                let v = self
+                                                                    .new_meta_val
+                                                                    .trim()
+                                                                    .to_string();
+                                                                if !k.is_empty() && !v.is_empty() {
+                                                                    page.meta.push(
+                                                                        model::NoteMeta {
+                                                                            key: k,
+                                                                            value: v,
+                                                                        },
+                                                                    );
+                                                                    page.updated =
+                                                                        Some(model::now_stamp());
+                                                                    page_edited = true;
+                                                                }
+                                                                if page.prune_empty_meta() {
+                                                                    page.updated =
+                                                                        Some(model::now_stamp());
+                                                                    page_edited = true;
+                                                                }
+                                                                self.editing_meta = false;
+                                                                self.new_meta_key.clear();
+                                                                self.new_meta_val.clear();
+                                                                self.focus_meta_value_idx = None;
+                                                            }
+                                                        },
+                                                    );
+                                                });
+
+                                                ui.add_space(6.0);
+
+                                                // Existing appended metadata rows
+                                                let mut remove_idx: Option<usize> = None;
+                                                if page.meta.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(t(
+                                                            lang,
+                                                            "Belum ada metadata. Klik saran di bawah atau tambahkan field kustom.",
+                                                            "No metadata yet. Click a suggestion below or add a custom field.",
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(pal.text_muted),
+                                                    );
+                                                } else {
+                                                    let row_avail = ui.available_width();
+                                                    let key_w = 135.0_f32;
+                                                    let val_w = (row_avail - key_w - 58.0).max(120.0);
+                                                    for (idx, item) in
+                                                        page.meta.iter_mut().enumerate()
+                                                    {
+                                                        ui.horizontal(|ui| {
+                                                            let kr = ui.add(
+                                                                TextEdit::singleline(&mut item.key)
+                                                                    .id_salt(("meta_k", &pid, idx))
+                                                                    .hint_text(
+                                                                        RichText::new(t(
+                                                                            lang,
+                                                                            "Nama meta...",
+                                                                            "Field name...",
+                                                                        ))
+                                                                        .color(pal.text_muted),
+                                                                    )
+                                                                    .desired_width(key_w),
+                                                            );
+                                                            if kr.changed() {
+                                                                page.updated =
+                                                                    Some(model::now_stamp());
+                                                                page_edited = true;
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(":")
+                                                                    .strong()
+                                                                    .color(pal.text_muted),
+                                                            );
+                                                            let vr = ui.add(
+                                                                TextEdit::singleline(&mut item.value)
+                                                                    .id_salt(("meta_v", &pid, idx))
+                                                                    .hint_text(
+                                                                        RichText::new(t(
+                                                                            lang,
+                                                                            "Isi nilai...",
+                                                                            "Enter value...",
+                                                                        ))
+                                                                        .color(pal.text_muted),
+                                                                    )
+                                                                    .desired_width(val_w),
+                                                            );
+                                                            if self.focus_meta_value_idx
+                                                                == Some(idx)
+                                                            {
+                                                                vr.request_focus();
+                                                                self.focus_meta_value_idx = None;
+                                                            }
+                                                            if vr.changed() {
+                                                                page.updated =
+                                                                    Some(model::now_stamp());
+                                                                page_edited = true;
+                                                            }
+                                                            let del = egui::Button::new(
+                                                                RichText::new("×")
+                                                                    .size(13.0)
+                                                                    .color(pal.danger),
+                                                            )
+                                                            .fill(pal.danger_soft)
+                                                            .stroke(Stroke::NONE)
+                                                            .corner_radius(CornerRadius::same(6))
+                                                            .min_size(Vec2::new(24.0, 22.0));
+                                                            if ui
+                                                                .add(del)
+                                                                .on_hover_text(t(
+                                                                    lang,
+                                                                    "Hapus field metadata ini",
+                                                                    "Remove this metadata field",
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                remove_idx = Some(idx);
+                                                            }
+                                                        });
+                                                        ui.add_space(4.0);
+                                                    }
+                                                }
+                                                if let Some(ri) = remove_idx {
+                                                    page.meta.remove(ri);
+                                                    page.updated = Some(model::now_stamp());
+                                                    page_edited = true;
+                                                }
+
+                                                // Quick-append preset chips (only those not yet added)
+                                                let remaining_presets: Vec<&'static str> =
+                                                    model::PRESET_META_KEYS
+                                                        .iter()
+                                                        .copied()
+                                                        .filter(|preset| {
+                                                            !page.meta.iter().any(|m| {
+                                                                m.key
+                                                                    .trim()
+                                                                    .eq_ignore_ascii_case(preset)
+                                                            })
+                                                        })
+                                                        .collect();
+                                                if !remaining_presets.is_empty() {
+                                                    ui.add_space(6.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "Tambah cepat:",
+                                                                "Quick add:",
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(pal.text_muted),
+                                                        );
+                                                        for preset in remaining_presets {
+                                                            let chip = egui::Button::new(
+                                                                RichText::new(format!("+ {preset}"))
+                                                                    .size(11.0)
+                                                                    .color(pal.text_secondary),
+                                                            )
+                                                            .fill(pal.bg_input)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                pal.border,
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(10));
+                                                            if ui.add(chip).clicked() {
+                                                                page.meta.push(model::NoteMeta {
+                                                                    key: preset.to_string(),
+                                                                    value: String::new(),
+                                                                });
+                                                                self.focus_meta_value_idx = Some(
+                                                                    page.meta.len() - 1,
+                                                                );
+                                                                page.updated =
+                                                                    Some(model::now_stamp());
+                                                                page_edited = true;
+                                                            }
+                                                        }
+                                                    });
+                                                }
+
+                                                // Dynamic custom metadata field adder
+                                                ui.add_space(6.0);
+                                                ui.horizontal(|ui| {
+                                                    let row_avail = ui.available_width();
+                                                    let k_w = 135.0_f32;
+                                                    let v_w = (row_avail - k_w - 96.0).max(110.0);
+                                                    let kr = ui.add(
+                                                        TextEdit::singleline(&mut self.new_meta_key)
+                                                            .id_salt(("meta_new_k", &pid))
+                                                            .hint_text(
+                                                                RichText::new(t(
+                                                                    lang,
+                                                                    "Field kustom...",
+                                                                    "Custom field...",
+                                                                ))
+                                                                .color(pal.text_muted),
+                                                            )
+                                                            .desired_width(k_w),
+                                                    );
+                                                    let vr = ui.add(
+                                                        TextEdit::singleline(&mut self.new_meta_val)
+                                                            .id_salt(("meta_new_v", &pid))
+                                                            .hint_text(
+                                                                RichText::new(t(
+                                                                    lang,
+                                                                    "Nilai (opsional)...",
+                                                                    "Value (optional)...",
+                                                                ))
+                                                                .color(pal.text_muted),
+                                                            )
+                                                            .desired_width(v_w),
+                                                    );
+                                                    let enter_pressed = (kr.lost_focus()
+                                                        || vr.lost_focus())
+                                                        && ctx.input(|i| i.key_pressed(Key::Enter));
+                                                    let can_add =
+                                                        !self.new_meta_key.trim().is_empty();
+                                                    let add_btn = ui.add_enabled(
+                                                        can_add,
+                                                        egui::Button::new(
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "+ Tambah",
+                                                                "+ Add",
+                                                            ))
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(if can_add {
+                                                                Color32::WHITE
+                                                            } else {
+                                                                pal.text_muted
+                                                            }),
+                                                        )
+                                                        .fill(if can_add {
+                                                            pal.accent
+                                                        } else {
+                                                            pal.bg_input
+                                                        })
+                                                        .corner_radius(CornerRadius::same(8)),
+                                                    );
+                                                    if (add_btn.clicked() || enter_pressed)
+                                                        && can_add
+                                                    {
+                                                        let k =
+                                                            self.new_meta_key.trim().to_string();
+                                                        let v =
+                                                            self.new_meta_val.trim().to_string();
+                                                        let empty_val = v.is_empty();
+                                                        page.meta.push(model::NoteMeta {
+                                                            key: k,
+                                                            value: v,
+                                                        });
+                                                        if empty_val {
+                                                            self.focus_meta_value_idx =
+                                                                Some(page.meta.len() - 1);
+                                                        }
+                                                        self.new_meta_key.clear();
+                                                        self.new_meta_val.clear();
+                                                        page.updated = Some(model::now_stamp());
+                                                        page_edited = true;
+                                                    }
+                                                });
+                                            });
+                                    } else {
+                                        let filled: Vec<(String, String)> = page
+                                            .meta
+                                            .iter()
+                                            .filter(|m| {
+                                                !m.key.trim().is_empty()
+                                                    && !m.value.trim().is_empty()
+                                            })
+                                            .map(|m| {
+                                                (m.key.trim().to_string(), m.value.trim().to_string())
+                                            })
+                                            .collect();
+                                        if !filled.is_empty() {
+                                            ui.add_space(6.0);
+                                            let mut open_meta_editor = false;
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                                                for (k, v) in &filled {
+                                                    let kl = k.to_lowercase();
+                                                    let (fill, stroke, val_col) = if kl == "tag"
+                                                        || kl == "tags"
+                                                    {
+                                                        (
+                                                            pal.accent_soft,
+                                                            pal.accent.linear_multiply(0.45),
+                                                            pal.accent,
+                                                        )
+                                                    } else if kl == "deadline" || kl == "due" {
+                                                        (
+                                                            Color32::from_rgba_unmultiplied(
+                                                                251, 191, 36, 26,
+                                                            ),
+                                                            pal.amber.linear_multiply(0.55),
+                                                            pal.amber,
+                                                        )
+                                                    } else {
+                                                        (pal.bg_card, pal.border, pal.text_primary)
+                                                    };
+                                                    let chip_frame = Frame::new()
+                                                        .fill(fill)
+                                                        .stroke(Stroke::new(1.0_f32, stroke))
+                                                        .corner_radius(CornerRadius::same(8))
+                                                        .inner_margin(Margin::symmetric(8, 3))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    4.0;
+                                                                ui.label(
+                                                                    RichText::new(format!("{k}:"))
+                                                                        .size(11.5)
+                                                                        .strong()
+                                                                        .color(pal.text_muted),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(v)
+                                                                        .size(11.5)
+                                                                        .color(val_col),
+                                                                );
+                                                            });
+                                                        });
+                                                    if chip_frame
+                                                        .response
+                                                        .interact(Sense::click())
+                                                        .on_hover_text(t(
+                                                            lang,
+                                                            "Klik untuk mengedit metadata",
+                                                            "Click to edit metadata",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        open_meta_editor = true;
+                                                    }
+                                                }
+                                            });
+                                            if open_meta_editor {
+                                                self.editing_meta = true;
+                                            }
+                                        }
+                                    }
 
                                     ui.add_space(10.0);
                                     ui.add(egui::Separator::default().spacing(8.0));
@@ -4963,6 +6156,24 @@ impl CatatanApp {
                     });
             });
 
+        if let Some((from_sid, pid, to_bid, to_sid)) = menu_move_page_ed {
+            if let Some((bname, sname)) =
+                self.store.move_page_to_section(&from_sid, &pid, &to_bid, &to_sid)
+            {
+                self.selected_book = Some(to_bid);
+                self.selected_section = Some(to_sid);
+                self.select_page(Some(pid));
+                self.dirty = true;
+                self.save_now();
+                self.show_toast(
+                    match lang {
+                        Lang::Id => format!("Catatan dipindahkan ke '{bname}' › '{sname}'"),
+                        Lang::En => format!("Note moved to '{bname}' › '{sname}'"),
+                    },
+                    false,
+                );
+            }
+        }
         if trigger_archive_active {
             if let (Some(sid), Some(pid)) =
                 (self.selected_section.clone(), self.selected_page.clone())
@@ -5098,6 +6309,7 @@ impl CatatanApp {
             Modal::SmartImport { .. } => 700.0_f32,
             Modal::ClaudeFormat { .. } => 720.0_f32,
             Modal::Archive { .. } => 560.0_f32,
+            Modal::Trash { .. } => 560.0_f32,
             Modal::About => 440.0_f32,
             Modal::SetReminder { .. } => 420.0_f32,
             _ => 400.0_f32,
@@ -5110,6 +6322,7 @@ impl CatatanApp {
             Modal::NewSection { .. } => "modal_new_section",
             Modal::RenameSection { .. } => "modal_rename_section",
             Modal::LockPage { .. } => "modal_lock_page",
+            Modal::LockBulk { .. } => "modal_lock_bulk",
             Modal::ChangePassword { .. } => "modal_change_pw",
             Modal::ConfirmDelete { .. } => "modal_confirm_delete",
             Modal::UbuntuSetup { .. } => "modal_ubuntu_setup",
@@ -5117,6 +6330,7 @@ impl CatatanApp {
             Modal::ClaudeFormat { .. } => "modal_claude_format",
             Modal::SetReminder { .. } => "modal_set_reminder",
             Modal::Archive { .. } => "modal_archive",
+            Modal::Trash { .. } => "modal_trash",
             Modal::About => "modal_about",
         };
         let mut trigger_scan_folder = false;
@@ -5186,11 +6400,6 @@ impl CatatanApp {
                         if (submit || enter) && !name.trim().is_empty() {
                             let bid = model::new_id();
                             let sid = model::new_id();
-                            let p = model::new_page(
-                                t(lang, "Halaman Pertama", "First Page"),
-                                "",
-                            );
-                            let pid = p.id.clone();
                             self.store.books.push(Book {
                                 id: bid.clone(),
                                 name: name.trim().to_string(),
@@ -5202,12 +6411,10 @@ impl CatatanApp {
                                     icon: None,
                                     parent_id: None,
                                     is_divider: false,
-                                    pages: vec![p],
+                                    pages: Vec::new(),
                                 }],
                             });
-                            self.selected_book = Some(bid);
-                            self.selected_section = Some(sid);
-                            self.select_page(Some(pid));
+                            self.select_book(bid);
                             self.dirty = true;
                             self.save_now();
                             keep_open = false;
@@ -5366,12 +6573,6 @@ impl CatatanApp {
                             } else {
                                 Some(icon.clone())
                             };
-                            let pages = if is_div {
-                                Vec::new()
-                            } else {
-                                vec![model::new_page(t(lang, "Halaman Baru", "New Page"), "")]
-                            };
-                            let first_pid = pages.first().map(|p| p.id.clone());
                             if let Some(b) = self.store.books.iter_mut().find(|b| b.id == *book_id)
                             {
                                 b.sections.push(Section {
@@ -5381,14 +6582,14 @@ impl CatatanApp {
                                     icon: icon_opt,
                                     parent_id: pid_parent.clone(),
                                     is_divider: is_div,
-                                    pages,
+                                    pages: Vec::new(),
                                 });
                                 if let Some(p_id) = pid_parent {
                                     self.collapsed_sections.remove(&p_id);
                                 }
                                 if !is_div {
                                     self.selected_section = Some(sid);
-                                    self.select_page(first_pid);
+                                    self.select_page(None);
                                 }
                                 self.dirty = true;
                                 self.save_now();
@@ -5564,6 +6765,159 @@ impl CatatanApp {
                         }
                     }
 
+                    Modal::LockBulk {
+                        target,
+                        pw1,
+                        pw2,
+                        show_pw,
+                        error,
+                    } => {
+                        let what = match target {
+                            LockBulkTarget::Book(_) => {
+                                t(lang, "Kunci Seluruh Buku", "Lock Entire Notebook")
+                            }
+                            LockBulkTarget::Section { .. } => {
+                                t(lang, "Kunci Seluruh Bagian", "Lock Entire Section")
+                            }
+                        };
+                        ui.label(
+                            RichText::new(what)
+                                .size(18.0)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t(
+                                lang,
+                                "Setiap halaman yang belum terkunci akan dienkripsi dengan kata sandi yang sama (AES-256-GCM). Halaman yang sudah terkunci dilewati.",
+                                "Every not-yet-locked page gets encrypted with this same password (AES-256-GCM). Already-locked pages are skipped.",
+                            ))
+                            .size(12.5)
+                            .color(pal.text_secondary),
+                        );
+                        ui.add_space(16.0);
+
+                        styled_password_field(
+                            ui,
+                            pal,
+                            t(lang, "Kata sandi baru", "New password"),
+                            pw1,
+                            *show_pw,
+                            just_opened,
+                        );
+                        ui.add_space(10.0);
+                        let enter = styled_password_field(
+                            ui,
+                            pal,
+                            t(lang, "Ulangi kata sandi", "Repeat password"),
+                            pw2,
+                            *show_pw,
+                            false,
+                        );
+                        ui.add_space(8.0);
+                        ui.checkbox(show_pw, t(lang, "Tampilkan kata sandi", "Show password"));
+
+                        if let Some(err) = error.as_deref() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(err).size(12.5).color(pal.danger));
+                        }
+
+                        ui.add_space(18.0);
+                        let submit = modal_footer_buttons(
+                            ui,
+                            pal,
+                            t(lang, "Kunci & Enkripsi", "Lock & Encrypt"),
+                            pal.emerald,
+                            !pw1.is_empty() && !pw2.is_empty(),
+                            &mut keep_open,
+                        );
+                        if submit || enter {
+                            if pw1.len() < 3 {
+                                *error = Some(
+                                    t(
+                                        lang,
+                                        "Gunakan kata sandi minimal 3 karakter.",
+                                        "Use a password of at least 3 characters.",
+                                    )
+                                    .into(),
+                                );
+                            } else if pw1 != pw2 {
+                                *error = Some(
+                                    t(
+                                        lang,
+                                        "Konfirmasi kata sandi tidak sama.",
+                                        "Password confirmation doesn't match.",
+                                    )
+                                    .into(),
+                                );
+                            } else {
+                                let pw_c = pw1.clone();
+                                let pages: Vec<&mut model::Page> = match target {
+                                    LockBulkTarget::Book(bid) => self
+                                        .store
+                                        .books
+                                        .iter_mut()
+                                        .filter(|b| b.id == *bid)
+                                        .flat_map(|b| b.sections.iter_mut())
+                                        .flat_map(|s| s.pages.iter_mut())
+                                        .collect(),
+                                    LockBulkTarget::Section {
+                                        book_id,
+                                        section_id,
+                                    } => self
+                                        .store
+                                        .books
+                                        .iter_mut()
+                                        .filter(|b| b.id == *book_id)
+                                        .flat_map(|b| b.sections.iter_mut())
+                                        .filter(|s| s.id == *section_id)
+                                        .flat_map(|s| s.pages.iter_mut())
+                                        .collect(),
+                                };
+                                let mut locked_count = 0usize;
+                                for p in pages {
+                                    if p.locked {
+                                        continue;
+                                    }
+                                    if let Ok((salt, cipher)) = crypto::encrypt_text(&p.body, &pw_c)
+                                    {
+                                        p.salt = Some(salt);
+                                        p.body = cipher;
+                                        p.locked = true;
+                                        p.plain = None;
+                                        locked_count += 1;
+                                    }
+                                }
+                                if locked_count > 0 {
+                                    self.dirty = true;
+                                    self.save_now();
+                                    self.show_toast(
+                                        match lang {
+                                            Lang::Id => {
+                                                format!("{locked_count} halaman berhasil dikunci.")
+                                            }
+                                            Lang::En => {
+                                                format!("{locked_count} page(s) locked.")
+                                            }
+                                        },
+                                        false,
+                                    );
+                                    keep_open = false;
+                                } else {
+                                    *error = Some(
+                                        t(
+                                            lang,
+                                            "Tidak ada halaman yang perlu dikunci di sini.",
+                                            "There are no pages here left to lock.",
+                                        )
+                                        .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     Modal::ChangePassword {
                         page_id,
                         pw1,
@@ -5698,7 +7052,7 @@ impl CatatanApp {
                         if submit {
                             match target {
                                 DeleteTarget::Book(bid) => {
-                                    self.store.books.retain(|b| b.id != *bid);
+                                    self.store.trash_book(bid);
                                     if let Some(first) = self.store.books.first() {
                                         let id = first.id.clone();
                                         self.select_book(id);
@@ -5709,6 +7063,14 @@ impl CatatanApp {
                                     }
                                     self.dirty = true;
                                     self.save_now();
+                                    self.show_toast(
+                                        t(
+                                            lang,
+                                            "Buku dipindahkan ke Sampah (30 hari).",
+                                            "Notebook moved to Trash (30 days).",
+                                        ),
+                                        false,
+                                    );
                                 }
                                 DeleteTarget::Section {
                                     book_id,
@@ -5723,29 +7085,67 @@ impl CatatanApp {
                                                 s.parent_id = None;
                                             }
                                         }
-                                        b.sections.retain(|s| s.id != *section_id);
                                     }
+                                    self.store.trash_section(book_id, section_id);
                                     let bid = book_id.clone();
                                     self.select_book(bid);
                                     self.dirty = true;
                                     self.save_now();
+                                    self.show_toast(
+                                        t(
+                                            lang,
+                                            "Bagian dipindahkan ke Sampah (30 hari).",
+                                            "Section moved to Trash (30 days).",
+                                        ),
+                                        false,
+                                    );
                                 }
                                 DeleteTarget::Page {
                                     section_id,
                                     page_id,
                                 } => {
-                                    for b in &mut self.store.books {
-                                        if let Some(s) =
-                                            b.sections.iter_mut().find(|s| s.id == *section_id)
-                                        {
-                                            s.pages.retain(|p| p.id != *page_id);
-                                        }
-                                    }
+                                    self.store.trash_page(section_id, page_id);
                                     self.unlocked_pws.remove(page_id);
                                     let sid = section_id.clone();
                                     self.select_section(sid);
                                     self.dirty = true;
                                     self.save_now();
+                                    self.show_toast(
+                                        t(
+                                            lang,
+                                            "Catatan dipindahkan ke Sampah (30 hari).",
+                                            "Note moved to Trash (30 days).",
+                                        ),
+                                        false,
+                                    );
+                                }
+                                DeleteTarget::PagesBulk {
+                                    section_id,
+                                    page_ids,
+                                } => {
+                                    let mut moved = 0usize;
+                                    for pid in page_ids.iter() {
+                                        if self.store.trash_page(section_id, pid) {
+                                            self.unlocked_pws.remove(pid);
+                                            moved += 1;
+                                        }
+                                    }
+                                    self.selected_pages.clear();
+                                    let sid = section_id.clone();
+                                    self.select_section(sid);
+                                    self.dirty = true;
+                                    self.save_now();
+                                    self.show_toast(
+                                        match lang {
+                                            Lang::Id => {
+                                                format!("{moved} catatan dipindahkan ke Sampah (30 hari).")
+                                            }
+                                            Lang::En => {
+                                                format!("{moved} note(s) moved to Trash (30 days).")
+                                            }
+                                        },
+                                        false,
+                                    );
                                 }
                                 DeleteTarget::RemoveLock(pid) => {
                                     'outer2: for b in &mut self.store.books {
@@ -5766,6 +7166,19 @@ impl CatatanApp {
                                     self.dirty = true;
                                     self.save_now();
                                     self.show_toast("Proteksi kata sandi dihapus.", false);
+                                }
+                                DeleteTarget::TrashPurge(trash_id) => {
+                                    self.store.purge_trash_item(trash_id);
+                                    self.dirty = true;
+                                    self.save_now();
+                                    self.show_toast(
+                                        t(
+                                            lang,
+                                            "Item dihapus permanen dari Sampah.",
+                                            "Item permanently deleted from Trash.",
+                                        ),
+                                        false,
+                                    );
                                 }
                             }
                             keep_open = false;
@@ -7128,22 +8541,289 @@ impl CatatanApp {
                             keep_open = false;
                         }
                         if let Some((sid, pid)) = perm_delete_target {
-                            for b in &mut self.store.books {
-                                if let Some(s) = b.sections.iter_mut().find(|s| s.id == sid) {
-                                    s.pages.retain(|p| p.id != pid);
-                                }
-                            }
-                            self.unlocked_pws.remove(&pid);
-                            self.dirty = true;
-                            self.save_now();
-                            self.show_toast(
-                                t(
+                            // Always confirm before deleting a page, even from the Archive list.
+                            self.modal = Some(Modal::ConfirmDelete {
+                                title: t(lang, "Hapus Catatan Arsip", "Delete Archived Note").into(),
+                                message: t(
                                     lang,
-                                    "Catatan arsip dihapus permanen.",
-                                    "Archived note permanently deleted.",
-                                ),
-                                false,
+                                    "Pindahkan catatan ini ke Sampah? Bisa dipulihkan selama 30 hari.",
+                                    "Move this note to Trash? It can be restored within 30 days.",
+                                )
+                                .into(),
+                                target: DeleteTarget::Page {
+                                    section_id: sid,
+                                    page_id: pid,
+                                },
+                            });
+                            keep_open = false;
+                        }
+
+                        ui.add_space(12.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 36.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(t(lang, "Tutup", "Close"))
+                                                .size(13.0)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .fill(pal.bg_card)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .min_size(Vec2::new(86.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    keep_open = false;
+                                }
+                            },
+                        );
+                    }
+
+                    Modal::Trash { query } => {
+                        ui.horizontal(|ui| {
+                            let (tr, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                            draw_archive_icon(ui.painter(), tr, pal.danger);
+                            ui.label(
+                                RichText::new(t(lang, "Sampah", "Trash"))
+                                    .size(18.0)
+                                    .strong()
+                                    .color(pal.text_primary),
                             );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t(
+                                lang,
+                                "Buku, bagian, dan catatan yang dihapus disimpan di sini selama 30 hari sebelum dihapus otomatis.",
+                                "Deleted notebooks, sections, and notes stay here for 30 days before being purged automatically.",
+                            ))
+                            .size(12.5)
+                            .color(pal.text_secondary),
+                        );
+                        ui.add_space(12.0);
+
+                        Frame::new()
+                            .fill(pal.bg_input)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    TextEdit::singleline(query)
+                                        .hint_text(t(
+                                            lang,
+                                            "Filter sampah berdasarkan nama...",
+                                            "Filter trash by name...",
+                                        ))
+                                        .frame(false)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                        ui.add_space(10.0);
+
+                        let q_low = query.trim().to_lowercase();
+                        // (trash_id, kind_label, title, path, days_left)
+                        let trash_list: Vec<(String, &'static str, String, String, i64)> = self
+                            .store
+                            .trash
+                            .iter()
+                            .map(|item| match item {
+                                model::TrashItem::Book { id, book, .. } => (
+                                    id.clone(),
+                                    t(lang, "Buku", "Notebook"),
+                                    book.name.clone(),
+                                    String::new(),
+                                    item.days_left(),
+                                ),
+                                model::TrashItem::Section {
+                                    id,
+                                    book_name,
+                                    section,
+                                    ..
+                                } => (
+                                    id.clone(),
+                                    t(lang, "Bagian", "Section"),
+                                    section.name.clone(),
+                                    book_name.clone(),
+                                    item.days_left(),
+                                ),
+                                model::TrashItem::Page {
+                                    id,
+                                    book_name,
+                                    section_name,
+                                    page,
+                                    ..
+                                } => (
+                                    id.clone(),
+                                    t(lang, "Halaman", "Page"),
+                                    if page.title.trim().is_empty() {
+                                        t(lang, "(Tanpa judul)", "(Untitled)").to_string()
+                                    } else {
+                                        page.title.clone()
+                                    },
+                                    format!("{book_name} › {section_name}"),
+                                    item.days_left(),
+                                ),
+                            })
+                            .filter(|(_, _, title, path, _)| {
+                                q_low.is_empty()
+                                    || title.to_lowercase().contains(&q_low)
+                                    || path.to_lowercase().contains(&q_low)
+                            })
+                            .collect();
+
+                        let mut restore_trash_id: Option<String> = None;
+                        let mut purge_trash_id: Option<String> = None;
+
+                        let list_h = (modal_max_h - 210.0).clamp(160.0, 360.0);
+                        ScrollArea::vertical()
+                            .id_salt("trash_modal_scroll")
+                            .max_height(list_h)
+                            .show(ui, |ui| {
+                                if trash_list.is_empty() {
+                                    ui.add_space(28.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new(t(
+                                                lang,
+                                                "Sampah kosong.",
+                                                "Trash is empty.",
+                                            ))
+                                            .size(13.5)
+                                            .color(pal.text_muted),
+                                        );
+                                    });
+                                }
+                                for (tid, kind, title, path, days_left) in &trash_list {
+                                    Frame::new()
+                                        .fill(pal.bg_card)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.horizontal(|ui| {
+                                                        stat_pill(ui, kind, pal.bg_input, pal.text_muted);
+                                                        ui.label(
+                                                            RichText::new(truncate_chars(title, 40))
+                                                                .size(13.5)
+                                                                .strong()
+                                                                .color(pal.text_primary),
+                                                        );
+                                                    });
+                                                    let meta = if path.is_empty() {
+                                                        match lang {
+                                                            Lang::Id => format!(
+                                                                "Terhapus dalam {days_left} hari lagi"
+                                                            ),
+                                                            Lang::En => {
+                                                                format!("Purges in {days_left} days")
+                                                            }
+                                                        }
+                                                    } else {
+                                                        match lang {
+                                                            Lang::Id => format!(
+                                                                "{path}  •  Terhapus dalam {days_left} hari lagi"
+                                                            ),
+                                                            Lang::En => format!(
+                                                                "{path}  •  Purges in {days_left} days"
+                                                            ),
+                                                        }
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(meta)
+                                                            .size(11.0)
+                                                            .color(pal.text_muted),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new(t(
+                                                                        lang,
+                                                                        "Hapus Permanen",
+                                                                        "Delete Forever",
+                                                                    ))
+                                                                    .size(11.5)
+                                                                    .color(pal.danger),
+                                                                )
+                                                                .fill(pal.danger_soft)
+                                                                .stroke(Stroke::NONE)
+                                                                .corner_radius(CornerRadius::same(7)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            purge_trash_id = Some(tid.clone());
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new(t(
+                                                                        lang, "Pulihkan", "Restore",
+                                                                    ))
+                                                                    .size(11.5)
+                                                                    .strong()
+                                                                    .color(Color32::WHITE),
+                                                                )
+                                                                .fill(pal.accent)
+                                                                .stroke(Stroke::NONE)
+                                                                .corner_radius(CornerRadius::same(7)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            restore_trash_id = Some(tid.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(6.0);
+                                }
+                            });
+
+                        if let Some(tid) = restore_trash_id {
+                            if let Some((bid, sid, pid)) = self.store.restore_trash_item(&tid) {
+                                if let Some(bid) = bid {
+                                    self.selected_book = Some(bid);
+                                }
+                                if let Some(sid) = sid {
+                                    self.selected_section = Some(sid);
+                                }
+                                self.select_page(pid);
+                                self.dirty = true;
+                                self.save_now();
+                                self.show_toast(
+                                    t(
+                                        lang,
+                                        "Item dipulihkan dari Sampah.",
+                                        "Item restored from Trash.",
+                                    ),
+                                    false,
+                                );
+                            }
+                            keep_open = false;
+                        }
+                        if let Some(tid) = purge_trash_id {
+                            self.modal = Some(Modal::ConfirmDelete {
+                                title: t(lang, "Hapus Permanen", "Delete Forever").into(),
+                                message: t(
+                                    lang,
+                                    "Item ini akan dihapus permanen dan tidak bisa dipulihkan lagi. Lanjutkan?",
+                                    "This item will be permanently deleted and cannot be recovered. Continue?",
+                                )
+                                .into(),
+                                target: DeleteTarget::TrashPurge(tid),
+                            });
+                            keep_open = false;
                         }
 
                         ui.add_space(12.0);
@@ -7720,11 +9400,7 @@ fn sidebar_row(
     let bg = if hovered_drop {
         pal.accent_soft
     } else if active {
-        if pal.dark {
-            Color32::from_rgb(56, 48, 86)
-        } else {
-            pal.bg_card_active
-        }
+        pal.bg_card_active
     } else if resp.hovered() {
         pal.bg_card_hover
     } else {
@@ -7751,19 +9427,34 @@ fn sidebar_row(
     let mut left_cursor = row_rect.left() + 10.0;
 
     // Optional collapse toggle arrow for parent sections that contain sub-sections
+    // Drawn as a small filled triangle (not a text letter) so it reads as a disclosure
+    // icon rather than a stray "V"/">" character.
     if let Some(collapsed) = collapse_state {
         let chev_rect = Rect::from_center_size(
             Pos2::new(left_cursor + 4.0, row_rect.center().y),
             Vec2::new(14.0, 20.0),
         );
-        let arrow = if collapsed { ">" } else { "v" };
-        ui.painter().text(
-            chev_rect.center(),
-            Align2::CENTER_CENTER,
-            arrow,
-            FontId::proportional(10.0),
+        let c = chev_rect.center();
+        let tri = if collapsed {
+            // Pointing right
+            vec![
+                Pos2::new(c.x - 2.5, c.y - 4.0),
+                Pos2::new(c.x - 2.5, c.y + 4.0),
+                Pos2::new(c.x + 3.5, c.y),
+            ]
+        } else {
+            // Pointing down
+            vec![
+                Pos2::new(c.x - 4.0, c.y - 2.5),
+                Pos2::new(c.x + 4.0, c.y - 2.5),
+                Pos2::new(c.x, c.y + 3.5),
+            ]
+        };
+        ui.painter().add(egui::Shape::convex_polygon(
+            tri,
             pal.text_muted,
-        );
+            Stroke::NONE,
+        ));
         if resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if chev_rect.expand(4.0).contains(pos) {
@@ -7793,13 +9484,14 @@ fn sidebar_row(
     } else {
         pal.text_secondary
     };
-    let max_chars = ((row_rect.right() - left_cursor - 36.0) / 7.4).max(7.0) as usize;
-    let display_name = truncate_chars(name, max_chars);
+    let name_font = FontId::proportional(if indent > 0.0 { 12.5 } else { 13.5 });
+    let max_name_w = (row_rect.right() - left_cursor - 36.0).max(24.0);
+    let display_name = fit_text_to_width(ui, name, name_font.clone(), max_name_w);
     ui.painter().text(
         Pos2::new(left_cursor, row_rect.center().y),
         Align2::LEFT_CENTER,
         display_name,
-        FontId::proportional(if indent > 0.0 { 12.5 } else { 13.5 }),
+        name_font,
         text_color,
     );
 
@@ -7937,10 +9629,12 @@ fn page_card(
         },
     );
 
+    // Truncate so a long "Updated ... • Reminder ..." tag never leaks past the card edge.
+    let max_date = ((w - left_pad - 12.0) / 5.8).max(10.0) as usize;
     ui.painter().text(
         Pos2::new(title_x, rect.bottom() - 10.0),
         Align2::LEFT_BOTTOM,
-        date,
+        truncate_chars(date, max_date),
         FontId::proportional(10.5),
         pal.text_muted,
     );
@@ -8477,7 +10171,29 @@ fn render_highlighted_snippet(
     ui.label(job);
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
+/// Truncates `text` to fit within `max_width` pixels using real glyph measurement, so wide
+/// characters (color emoji prefixes in Book/Section names) never overflow past a fixed-width
+/// row and collide with whatever is drawn next to it (e.g. the count badge).
+fn fit_text_to_width(ui: &egui::Ui, text: &str, font: FontId, max_width: f32) -> String {
+    let measure = |s: &str| {
+        ui.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x)
+    };
+    if measure(text) <= max_width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut end = chars.len();
+    while end > 1 {
+        end -= 1;
+        let candidate: String = chars[..end].iter().collect::<String>() + "…";
+        if measure(&candidate) <= max_width {
+            return candidate;
+        }
+    }
+    "…".to_string()
+}
+
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -8640,6 +10356,57 @@ fn draw_archive_icon(p: &egui::Painter, r: Rect, c: Color32) {
         [
             Pos2::new(r.center().x - 2.6, body.center().y),
             Pos2::new(r.center().x + 2.6, body.center().y),
+        ],
+        st,
+    );
+}
+
+fn draw_trash_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let st = Stroke::new(1.35_f32, c);
+    p.line_segment(
+        [
+            Pos2::new(r.left() + 1.0, r.top() + 2.8),
+            Pos2::new(r.right() - 1.0, r.top() + 2.8),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(r.center().x - 2.2, r.top() + 2.8),
+            Pos2::new(r.center().x - 1.4, r.top() + 0.8),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(r.center().x - 1.4, r.top() + 0.8),
+            Pos2::new(r.center().x + 1.4, r.top() + 0.8),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(r.center().x + 1.4, r.top() + 0.8),
+            Pos2::new(r.center().x + 2.2, r.top() + 2.8),
+        ],
+        st,
+    );
+    let body = Rect::from_min_max(
+        Pos2::new(r.left() + 1.8, r.top() + 2.8),
+        Pos2::new(r.right() - 1.8, r.bottom() - 0.8),
+    );
+    p.rect_stroke(body, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+    p.line_segment(
+        [
+            Pos2::new(r.center().x - 1.1, body.top() + 1.4),
+            Pos2::new(r.center().x - 1.1, body.bottom() - 1.4),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(r.center().x + 1.1, body.top() + 1.4),
+            Pos2::new(r.center().x + 1.1, body.bottom() - 1.4),
         ],
         st,
     );
@@ -9150,6 +10917,11 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        // In --screenshot mode the window never gets a compositor frame callback (it's
+        // inactive/unfocused, and may be fully stalled behind a locked screen), so with
+        // vsync left on the GL buffer swap blocks forever waiting for one and the picture
+        // never comes. Turning vsync off lets frames render on their own schedule instead.
+        vsync: shot_path.is_none(),
         ..Default::default()
     };
 

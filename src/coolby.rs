@@ -548,16 +548,15 @@ impl CoolbyPet {
             );
             ui.add_space(3.0);
             for (bid, sid, pid, title, at) in upcoming_reminders.iter().take(3) {
+                // Truncate so a long title never pushes the pill past the popover's edge.
+                let max_chars = ((ui.available_width() - 16.0) / 6.0).max(12.0) as usize;
+                let label = crate::truncate_chars(&format!("{at}  •  {title}"), max_chars);
                 let row = ui.add(
-                    egui::Button::new(
-                        RichText::new(format!("{at}  •  {title}"))
-                            .size(11.5)
-                            .color(pal.text_primary),
-                    )
-                    .fill(pal.bg_card)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(ui.available_width(), 24.0)),
+                    egui::Button::new(RichText::new(label).size(11.5).color(pal.text_primary))
+                        .fill(pal.bg_card)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(ui.available_width(), 24.0)),
                 );
                 if row.clicked() {
                     self.panel_open = false;
@@ -670,6 +669,57 @@ pub fn spawn_floating_desktop_pet() {
     }
 }
 
+/// Stops the independent floating Coolby process started by [`spawn_floating_desktop_pet`],
+/// so clicking "Float Coolby" again actually turns it back off instead of doing nothing.
+pub fn stop_floating_desktop_pet() {
+    let path = floating_pid_file();
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+        }
+    }
+    clear_floating_pid();
+}
+
+/// What the main app should do with the floating Coolby process when the main window closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatingExitAction {
+    /// Leave everything as-is (do NOT spawn Coolby if floating is off; keep it alive if floating
+    /// is on and `keep_floating_on_close` is enabled).
+    None,
+    /// Stop the already-running floating Coolby so it closes together with the main app.
+    StopFloating,
+}
+
+/// Decides how `on_exit` handles floating Coolby.
+/// Crucially, closing the main app must NEVER spawn a floating Coolby when floating is off —
+/// otherwise a Coolby icon unexpectedly appears in the Ubuntu dock on exit.
+pub fn floating_exit_action(
+    read_only_demo: bool,
+    floating_running: bool,
+    keep_floating_on_close: bool,
+) -> FloatingExitAction {
+    if read_only_demo || !floating_running {
+        return FloatingExitAction::None;
+    }
+    if keep_floating_on_close {
+        FloatingExitAction::None
+    } else {
+        FloatingExitAction::StopFloating
+    }
+}
+
+/// Toggles the floating pet on or off, returning `true` if it is now running.
+pub fn toggle_floating_desktop_pet() -> bool {
+    if is_floating_desktop_running() {
+        stop_floating_desktop_pet();
+        false
+    } else {
+        spawn_floating_desktop_pet();
+        true
+    }
+}
+
 /// Standalone always-on-top transparent desktop Coolby window (`--coolby-float`).
 pub struct CoolbyDesktopApp {
     pet: CoolbyPet,
@@ -678,15 +728,25 @@ pub struct CoolbyDesktopApp {
     last_check: Instant,
     fired_alert: Option<(String, String, String, String, String)>,
     expanded: bool,
+    tray: std::sync::Arc<crate::tray::TrayShared>,
+    shown: bool,
+    size_idx: u8,
+    last_scale: f32,
 }
 
 impl CoolbyDesktopApp {
     pub fn run() -> eframe::Result<()> {
         write_floating_pid();
+        let data_file = model::default_data_file();
+        let store = NotebookStore::load(&data_file);
+        let tray = crate::tray::TrayShared::new(store.coolby_size);
+        crate::tray::spawn_tray(tray.clone(), data_file.clone(), store.lang);
+
+        let scale = crate::tray::size_scale(store.coolby_size);
         let mut viewport = egui::ViewportBuilder::default()
             .with_title("Coolby — My Only Notes")
             .with_app_id("coolby-pet")
-            .with_inner_size([190.0, 240.0])
+            .with_inner_size([190.0 * scale, 240.0 * scale])
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
@@ -704,20 +764,19 @@ impl CoolbyDesktopApp {
         eframe::run_native(
             "Coolby",
             options,
-            Box::new(|cc| {
-                let data_file = model::default_data_file();
-                let store = NotebookStore::load(&data_file);
+            Box::new(move |cc| {
                 apply_theme(&cc.egui_ctx, store.dark_mode);
                 let mut pet = CoolbyPet::default();
                 pet.say(
                     t(
                         store.lang,
-                        "Aku tetap mengambang di desktop! Klik aku.",
-                        "Floating on your desktop! Click me anytime.",
+                        "Aku tetap mengambang di desktop! Klik aku, atau pakai ikon di system tray.",
+                        "Floating on your desktop! Click me, or use the system tray icon.",
                     ),
                     CoolbyMood::Happy,
                     5,
                 );
+                let size_idx = store.coolby_size;
                 Ok(Box::new(Self {
                     pet,
                     store,
@@ -725,6 +784,10 @@ impl CoolbyDesktopApp {
                     last_check: Instant::now(),
                     fired_alert: None,
                     expanded: false,
+                    tray,
+                    shown: true,
+                    size_idx,
+                    last_scale: scale,
                 }))
             }),
         )
@@ -777,20 +840,46 @@ impl eframe::App for CoolbyDesktopApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        use std::sync::atomic::Ordering;
+
         self.reload_and_check_reminders();
         ctx.request_repaint_after(Duration::from_millis(33));
+
+        // React to the system tray icon: Quit, Show/Hide, and size changes all come from a
+        // background thread via shared atomics, polled here every frame.
+        if self.tray.quit.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let want_shown = self.tray.visible.load(Ordering::Relaxed);
+        if want_shown != self.shown {
+            self.shown = want_shown;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(want_shown));
+        }
+        // The tray menu and the main app's Settings can both change the size; whichever wins,
+        // keep both sides (and the next launch's persisted value) in sync.
+        let tray_size = self.tray.size_idx.load(Ordering::Relaxed);
+        if tray_size != self.size_idx {
+            self.size_idx = tray_size;
+        } else if self.store.coolby_size != self.size_idx {
+            self.size_idx = self.store.coolby_size;
+            self.tray.size_idx.store(self.size_idx, Ordering::Relaxed);
+        }
+        let scale = crate::tray::size_scale(self.size_idx);
 
         let pal = apply_theme(ctx, self.store.dark_mode);
         let lang = self.store.lang;
 
-        // Dynamically resize transparent viewport when quick panel opens/closes
+        // Dynamically resize transparent viewport when the quick panel opens/closes or the
+        // size changes.
         let want_expanded = self.pet.panel_open;
-        if want_expanded != self.expanded {
+        if want_expanded != self.expanded || scale != self.last_scale {
             self.expanded = want_expanded;
+            self.last_scale = scale;
             let sz = if want_expanded {
-                Vec2::new(540.0, 420.0)
+                Vec2::new(540.0, 420.0) * scale
             } else {
-                Vec2::new(190.0, 240.0)
+                Vec2::new(190.0, 240.0) * scale
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
         }
@@ -845,7 +934,7 @@ impl eframe::App for CoolbyDesktopApp {
                             .corner_radius(CornerRadius::same(14))
                             .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
-                                ui.set_width(325.0);
+                                ui.set_width(325.0 * scale);
                                 event = self.pet.render_panel_contents(
                                     ui,
                                     &pal,
@@ -896,8 +985,10 @@ impl eframe::App for CoolbyDesktopApp {
 
                     // Coolby robot column (drag moves the entire desktop window!)
                     ui.vertical(|ui| {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(172.0, 224.0), Sense::click_and_drag());
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(172.0, 224.0) * scale,
+                            Sense::click_and_drag(),
+                        );
                         if resp.drag_started() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                         }
@@ -993,5 +1084,33 @@ mod tests {
         pet.say("Pengingat rapat!", CoolbyMood::Alert, 5);
         assert_eq!(pet.mood, CoolbyMood::Alert);
         assert_eq!(pet.speech, "Pengingat rapat!");
+    }
+
+    #[test]
+    fn exit_never_spawns_coolby_when_floating_is_off() {
+        // Even if keep_floating_on_close was previously enabled, closing the app while
+        // floating is OFF must do nothing (never spawn Coolby into the dock).
+        assert_eq!(
+            floating_exit_action(false, false, true),
+            FloatingExitAction::None
+        );
+        assert_eq!(
+            floating_exit_action(false, false, false),
+            FloatingExitAction::None
+        );
+        // When floating IS running, honor the keep_floating_on_close preference.
+        assert_eq!(
+            floating_exit_action(false, true, true),
+            FloatingExitAction::None
+        );
+        assert_eq!(
+            floating_exit_action(false, true, false),
+            FloatingExitAction::StopFloating
+        );
+        // Demo / screenshot mode never touches any external floating process.
+        assert_eq!(
+            floating_exit_action(true, true, false),
+            FloatingExitAction::None
+        );
     }
 }

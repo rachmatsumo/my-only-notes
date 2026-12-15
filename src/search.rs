@@ -82,11 +82,19 @@ pub fn deep_search(
                     .as_ref()
                     .map(|r| r.note.to_lowercase())
                     .unwrap_or_default();
-
-                let combined = format!("{title_l}\n{body_l}\n{book_l}\n{sec_l}\n{rem_l}");
+                let meta_display: String = page
+                    .meta
+                    .iter()
+                    .filter(|m| !m.key.trim().is_empty() && !m.value.trim().is_empty())
+                    .map(|m| format!("{}: {}", m.key.trim(), m.value.trim()))
+                    .collect::<Vec<_>>()
+                    .join(" • ");
+                let meta_l = meta_display.to_lowercase();
 
                 let mut matched_terms = 0usize;
                 let mut total_occurrences = 0usize;
+                let mut body_matched_any = false;
+                let mut meta_matched_any = false;
                 let mut score = 0i32;
 
                 // Exact full phrase bonus
@@ -96,41 +104,50 @@ pub fn deep_search(
                 if body_l.contains(&q_lower) {
                     score += 30;
                 }
+                if !meta_l.is_empty() && meta_l.contains(&q_lower) {
+                    score += 28;
+                }
 
                 for term in &terms {
                     let in_title = title_l.matches(term).count();
                     let in_body = body_l.matches(term).count();
-                    let in_meta = book_l.matches(term).count()
+                    let in_page_meta = meta_l.matches(term).count();
+                    let in_container = book_l.matches(term).count()
                         + sec_l.matches(term).count()
                         + rem_l.matches(term).count();
 
-                    if in_title + in_body + in_meta > 0 {
+                    if in_body > 0 {
+                        body_matched_any = true;
+                    }
+                    if in_page_meta > 0 {
+                        meta_matched_any = true;
+                    }
+
+                    if in_title + in_body + in_page_meta + in_container > 0 {
                         matched_terms += 1;
-                        total_occurrences += in_title + in_body;
+                        total_occurrences += in_title + in_body + in_page_meta;
                         score += (in_title as i32) * 14
                             + (in_body.min(10) as i32) * 6
-                            + (in_meta.min(3) as i32) * 4;
+                            + (in_page_meta.min(5) as i32) * 10
+                            + (in_container.min(3) as i32) * 4;
                     }
                 }
 
-                // Require all terms for short queries; for 3+ word queries allow strong partial matches too
-                let min_required = if terms.len() <= 2 {
-                    terms.len()
-                } else {
-                    (terms.len() * 2).div_ceil(3)
-                };
-
-                if matched_terms < min_required || (total_occurrences == 0 && !combined.contains(&q_lower))
-                {
-                    if matched_terms < min_required {
-                        continue;
-                    }
+                // Require at least one matching term (OR semantics) so multi-word queries never
+                // come back empty just because one word is missing; ranking (score) pushes notes
+                // that match every term to the top instead of hiding partial matches entirely.
+                if matched_terms == 0 {
+                    continue;
                 }
                 if matched_terms == terms.len() {
                     score += 20;
                 }
 
-                let snippet = extract_best_snippet(&clean_body, &q_lower, &terms);
+                let snippet = if !body_matched_any && meta_matched_any {
+                    extract_best_snippet(&meta_display, &q_lower, &terms)
+                } else {
+                    extract_best_snippet(&clean_body, &q_lower, &terms)
+                };
                 let first_match_char = find_first_char_match(raw_body, &q_lower, &terms);
 
                 hits.push(SearchHit {
@@ -262,5 +279,26 @@ mod tests {
         assert_eq!(hits[0].page_title, "Rapat Bandara");
         assert!(hits[0].match_count >= 3);
         assert!(hits[0].snippet.to_lowercase().contains("ils"));
+    }
+
+    #[test]
+    fn deep_search_finds_note_by_dynamic_meta_fields() {
+        let mut store = model::sample_data();
+        let mut p = model::new_page("Kickoff Sprint", "Agenda umum tanpa nama pembicara.");
+        p.meta.push(model::NoteMeta {
+            key: "Lead By".into(),
+            value: "Rina Kusuma".into(),
+        });
+        p.meta.push(model::NoteMeta {
+            key: "Place Taken".into(),
+            value: "Ruang Merpati".into(),
+        });
+        store.books[0].sections[0].pages.push(p);
+
+        let unlocked = HashMap::new();
+        let hits = deep_search(&store, &unlocked, "Merpati");
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].page_title, "Kickoff Sprint");
+        assert!(hits[0].snippet.contains("Place Taken: Ruang Merpati"));
     }
 }
