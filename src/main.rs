@@ -2049,6 +2049,8 @@ impl CatatanApp {
         let mut trigger_duplicate = false;
         let mut trigger_ubuntu_setup = false;
         let mut trigger_backup_modal = false;
+        let mut trigger_archive_modal = false;
+        let mut trigger_trash_modal = false;
         let mut trigger_claude = false;
         let mut trigger_toggle_coolby = false;
         let mut trigger_float_coolby = false;
@@ -2061,6 +2063,15 @@ impl CatatanApp {
             .current_page()
             .map(|p| self.unlocked_pws.contains_key(&p.id))
             .unwrap_or(false);
+        let archived_count: usize = self
+            .store
+            .books
+            .iter()
+            .flat_map(|b| b.sections.iter())
+            .flat_map(|s| s.pages.iter())
+            .filter(|p| p.archived)
+            .count();
+        let trash_count: usize = self.store.trash.len();
 
         egui::TopBottomPanel::top("header_bar")
             .exact_height(54.0)
@@ -2102,7 +2113,7 @@ impl CatatanApp {
                     ui.add_space(14.0);
 
                     // Sleek Pill Search Box
-                    let search_w = (ui.available_width() - 525.0).clamp(160.0, 320.0);
+                    let search_w = (ui.available_width() - 710.0).clamp(150.0, 320.0);
                     let search_frame = Frame::new()
                         .fill(pal.bg_input)
                         .stroke(Stroke::new(1.0_f32, pal.border))
@@ -2561,6 +2572,64 @@ impl CatatanApp {
                             toggle_lang = true;
                         }
 
+                        // 3b. Uniform 34px Trash (Sampah) pill — placed right after Archive (visually: Lock | Archive | Trash)
+                        let trash_lbl = if trash_count > 0 {
+                            format!("{} ({trash_count})", t(lang, "Sampah", "Trash"))
+                        } else {
+                            t(lang, "Sampah", "Trash").to_string()
+                        };
+                        let trash_fg = if trash_count > 0 {
+                            pal.danger
+                        } else {
+                            pal.text_primary
+                        };
+                        if pill_icon_btn(
+                            ui,
+                            pal,
+                            &trash_lbl,
+                            pal.bg_card,
+                            trash_fg,
+                            t(
+                                lang,
+                                "Pulihkan atau hapus permanen item yang dihapus (30 hari)",
+                                "Restore or permanently delete removed items (30 days)",
+                            ),
+                            draw_trash_icon,
+                        )
+                        .clicked()
+                        {
+                            trigger_trash_modal = true;
+                        }
+
+                        // 3a. Uniform 34px Archive (Arsip) pill — right after Lock
+                        let arch_lbl = if archived_count > 0 {
+                            format!("{} ({archived_count})", t(lang, "Arsip", "Archive"))
+                        } else {
+                            t(lang, "Arsip", "Archive").to_string()
+                        };
+                        let arch_fg = if archived_count > 0 {
+                            pal.amber
+                        } else {
+                            pal.text_primary
+                        };
+                        if pill_icon_btn(
+                            ui,
+                            pal,
+                            &arch_lbl,
+                            pal.bg_card,
+                            arch_fg,
+                            t(
+                                lang,
+                                "Lihat, pulihkan, atau kelola catatan yang diarsipkan",
+                                "View, restore, or manage archived notes",
+                            ),
+                            draw_archive_icon,
+                        )
+                        .clicked()
+                        {
+                            trigger_archive_modal = true;
+                        }
+
                         // 4. Uniform 34px Lock / Security pill button
                         if current_locked && current_unlocked {
                             let sec_popup_id = ui.make_persistent_id("header_security_popup");
@@ -2832,6 +2901,16 @@ impl CatatanApp {
                 status: None,
             });
         }
+        if trigger_archive_modal {
+            self.open_modal(Modal::Archive {
+                query: String::new(),
+            });
+        }
+        if trigger_trash_modal {
+            self.open_modal(Modal::Trash {
+                query: String::new(),
+            });
+        }
         if trigger_claude {
             self.open_modal(Modal::ClaudeFormat {
                 selected_prompt_idx: 0,
@@ -2918,15 +2997,6 @@ impl CatatanApp {
             .collect();
 
         let current_book_id = self.selected_book.clone();
-        let archived_count: usize = self
-            .store
-            .books
-            .iter()
-            .flat_map(|b| b.sections.iter())
-            .flat_map(|s| s.pages.iter())
-            .filter(|p| p.archived)
-            .count();
-        let trash_count: usize = self.store.trash.len();
 
         // (id, name, color, icon, active_page_count, parent_id, is_divider)
         let sections_snapshot: Vec<(
@@ -3216,11 +3286,9 @@ impl CatatanApp {
 
                 ui.add_space(6.0);
 
-                // Reserve space for everything below the sections list: separator, the Coolby
-                // card, the Archive row, and the Trash row — so the scroll area never claims
-                // more height than is actually left, which used to make the last row bleed
-                // into the fixed block underneath it.
-                let bottom_reserve = 192.0;
+                // Reserve space for everything below the sections list: Settings, Coolby card,
+                // and Timeline / Gantt row — plus breathing room so sections never overlap it.
+                let bottom_reserve = 164.0;
                 let sec_height = (ui.available_height() - bottom_reserve).max(96.0);
                 ScrollArea::vertical()
                     .id_salt("sections_scroll")
@@ -3709,116 +3777,6 @@ impl CatatanApp {
                     }
 
                     ui.add_space(6.0);
-
-                    // Sleek Archive (Arsip) row right above Coolby card!
-                    let arch_w = ui.available_width();
-                    let (arch_rect, arch_resp) =
-                        ui.allocate_exact_size(Vec2::new(arch_w, 32.0), Sense::click());
-                    let arch_bg = if arch_resp.hovered() {
-                        pal.bg_card_hover
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    ui.painter()
-                        .rect_filled(arch_rect, CornerRadius::same(9), arch_bg);
-                    let arch_ic = Rect::from_center_size(
-                        Pos2::new(arch_rect.left() + 17.0, arch_rect.center().y),
-                        Vec2::splat(14.0),
-                    );
-                    draw_archive_icon(ui.painter(), arch_ic, pal.text_secondary);
-                    ui.painter().text(
-                        Pos2::new(arch_rect.left() + 31.0, arch_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        t(lang, "Arsip Catatan", "Archived Notes"),
-                        FontId::proportional(12.8),
-                        pal.text_secondary,
-                    );
-                    let badge_r = Rect::from_center_size(
-                        Pos2::new(arch_rect.right() - 18.0, arch_rect.center().y),
-                        Vec2::new(22.0, 18.0),
-                    );
-                    ui.painter()
-                        .rect_filled(badge_r, CornerRadius::same(9), pal.bg_input);
-                    ui.painter().text(
-                        badge_r.center(),
-                        Align2::CENTER_CENTER,
-                        archived_count.to_string(),
-                        FontId::proportional(11.0),
-                        if archived_count > 0 {
-                            pal.amber
-                        } else {
-                            pal.text_muted
-                        },
-                    );
-                    if arch_resp
-                        .on_hover_text(t(
-                            lang,
-                            "Lihat, pulihkan, atau kelola catatan yang diarsipkan",
-                            "View, restore, or manage archived notes",
-                        ))
-                        .clicked()
-                    {
-                        open_modal = Some(Modal::Archive {
-                            query: String::new(),
-                        });
-                    }
-
-                    ui.add_space(2.0);
-
-                    // Sleek Trash (Sampah) row — deleted Books/Sections/Pages recoverable for 30 days
-                    let trash_w = ui.available_width();
-                    let (trash_rect, trash_resp) =
-                        ui.allocate_exact_size(Vec2::new(trash_w, 32.0), Sense::click());
-                    let trash_bg = if trash_resp.hovered() {
-                        pal.bg_card_hover
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    ui.painter()
-                        .rect_filled(trash_rect, CornerRadius::same(9), trash_bg);
-                    let trash_ic = Rect::from_center_size(
-                        Pos2::new(trash_rect.left() + 17.0, trash_rect.center().y),
-                        Vec2::splat(14.0),
-                    );
-                    draw_trash_icon(ui.painter(), trash_ic, pal.text_secondary);
-                    ui.painter().text(
-                        Pos2::new(trash_rect.left() + 31.0, trash_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        t(lang, "Sampah", "Trash"),
-                        FontId::proportional(12.8),
-                        pal.text_secondary,
-                    );
-                    let trash_badge_r = Rect::from_center_size(
-                        Pos2::new(trash_rect.right() - 18.0, trash_rect.center().y),
-                        Vec2::new(22.0, 18.0),
-                    );
-                    ui.painter()
-                        .rect_filled(trash_badge_r, CornerRadius::same(9), pal.bg_input);
-                    ui.painter().text(
-                        trash_badge_r.center(),
-                        Align2::CENTER_CENTER,
-                        trash_count.to_string(),
-                        FontId::proportional(11.0),
-                        if trash_count > 0 {
-                            pal.danger
-                        } else {
-                            pal.text_muted
-                        },
-                    );
-                    if trash_resp
-                        .on_hover_text(t(
-                            lang,
-                            "Pulihkan atau hapus permanen item yang dihapus (30 hari)",
-                            "Restore or permanently delete removed items (30 days)",
-                        ))
-                        .clicked()
-                    {
-                        open_modal = Some(Modal::Trash {
-                            query: String::new(),
-                        });
-                    }
-
-                    ui.add_space(2.0);
 
                     // Sleek Project Timeline / Gantt Chart row (cross-notebook scheduling!)
                     let gantt_count = gantt::count_global_timeline_items(&self.store);
@@ -11513,7 +11471,10 @@ fn pill_icon_btn(
     tip: &str,
     draw_fn: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> egui::Response {
-    let w = (label.chars().count() as f32 * 7.6 + 40.0).max(78.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), fg);
+    let w = (galley.size().x + 42.0).max(82.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
     let fill = if resp.hovered() {
         pal.bg_card_hover
@@ -11527,16 +11488,16 @@ fn pill_icon_btn(
         Stroke::new(1.0_f32, pal.border),
         egui::StrokeKind::Inside,
     );
+    let content_w = 14.0 + 6.0 + galley.size().x;
+    let start_x = rect.center().x - content_w * 0.5;
     let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 17.0, rect.center().y),
+        Pos2::new(start_x + 7.0, rect.center().y),
         Vec2::splat(14.0),
     );
     draw_fn(ui.painter(), icon_rect, fg);
-    ui.painter().text(
-        Pos2::new(rect.left() + 30.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.5),
+    ui.painter().galley(
+        Pos2::new(start_x + 20.0, rect.center().y - galley.size().y * 0.5),
+        galley,
         fg,
     );
     resp.on_hover_text(tip)
