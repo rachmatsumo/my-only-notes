@@ -6,6 +6,12 @@
 
 ---
 
+## Pratinjau Aplikasi
+
+![Pratinjau My Only Notes](shots/now.png)
+
+---
+
 ## Fitur Utama
 
 - **Struktur Ala OneNote**: Kelola catatan secara rapi dalam **Buku Catatan › Bagian Berwarna › Halaman**, lengkap dengan **drag-and-drop** untuk memindahkan halaman atau bagian antar buku.
