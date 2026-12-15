@@ -4,3 +4,4 @@
 media/
 .env
 .DS_Store
+Release.md

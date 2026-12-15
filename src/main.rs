@@ -1,16 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backup;
 mod claude;
 mod coolby;
 mod coolby_art;
 mod crypto;
 mod emoji;
+mod gantt;
 mod i18n;
 mod media;
 mod model;
 mod richtext;
 mod search;
 mod sorter;
+mod stt;
 mod theme;
 mod tray;
 mod ubuntu;
@@ -120,6 +123,10 @@ enum AsyncAction {
     InsertedImage { page_id: String, result: Result<(String, String), String> },
     ClaudeGenerated { prompt_name: String, result: Result<String, String> },
     ExportedPage { path: PathBuf, result: Result<(), String> },
+    BackupFinished { result: Result<backup::BackupSummary, String> },
+    RestorePicked { path: PathBuf, mode: backup::RestoreMode },
+    SttTranscribed { page_id: String, result: Result<String, String> },
+    SttInstalled { result: Result<String, String> },
 }
 
 enum Modal {
@@ -204,6 +211,17 @@ enum Modal {
     Trash {
         query: String,
     },
+    BackupRestore {
+        mode: backup::RestoreMode,
+        busy: bool,
+        status: Option<Result<String, String>>,
+    },
+    SpeechToText {
+        backend: stt::SttBackend,
+        installing: bool,
+        status: Option<Result<String, String>>,
+    },
+    GlobalGantt,
     About,
 }
 
@@ -296,6 +314,15 @@ struct CatatanApp {
     new_meta_key: String,
     new_meta_val: String,
     focus_meta_value_idx: Option<usize>,
+    /// Offline & Live Streaming Speech-to-Text (Whisper) state.
+    stt_live: Option<stt::LiveSttHandle>,
+    stt_live_rx: Option<Receiver<stt::LiveSttEvent>>,
+    stt_transcribing: bool,
+    stt_lang: stt::SttLanguage,
+    stt_model: stt::WhisperModel,
+    /// Interactive Gantt chart / Timeline UI state (per-note & global).
+    show_note_gantt: bool,
+    gantt_ui: gantt::GanttUiState,
     emoji_cache: emoji::EmojiCache,
     media_cache: media::MediaCache,
     claude_cfg: claude::ClaudeConfig,
@@ -423,6 +450,13 @@ impl CatatanApp {
             new_meta_key: String::new(),
             new_meta_val: String::new(),
             focus_meta_value_idx: None,
+            stt_live: None,
+            stt_live_rx: None,
+            stt_transcribing: false,
+            stt_lang: stt::SttLanguage::Auto,
+            stt_model: stt::WhisperModel::Base,
+            show_note_gantt: false,
+            gantt_ui: gantt::GanttUiState::default(),
             emoji_cache: emoji::EmojiCache::default(),
             media_cache: media::MediaCache::default(),
             claude_cfg: if read_only_demo {
@@ -568,6 +602,8 @@ impl CatatanApp {
         self.new_meta_key.clear();
         self.new_meta_val.clear();
         self.focus_meta_value_idx = None;
+        self.show_note_gantt = false;
+        self.gantt_ui.selected_task_id = None;
         self.editor_cursor = None;
         self.pending_cursor_pos = None;
     }
@@ -962,6 +998,57 @@ impl CatatanApp {
     }
 
     fn poll_async(&mut self) {
+        // 1. Drain any Live Streaming Speech-to-Text events (never blocked by `self.rx`)
+        let mut live_events = Vec::new();
+        if let Some(rx) = self.stt_live_rx.as_ref() {
+            while let Ok(ev) = rx.try_recv() {
+                live_events.push(ev);
+            }
+        }
+        if !live_events.is_empty() {
+            let lang = self.store.lang;
+            let target_pid = self
+                .stt_live
+                .as_ref()
+                .map(|h| h.page_id.clone())
+                .or_else(|| self.selected_page.clone());
+            for ev in live_events {
+                match ev {
+                    stt::LiveSttEvent::Ready => {
+                        if let Some(h) = self.stt_live.as_mut() {
+                            h.ready = true;
+                        }
+                        self.coolby.say(
+                            t(
+                                lang,
+                                "Dikte live aktif! Mulai bicara — teks muncul langsung di editor.",
+                                "Live dictation active! Speak now — words appear live in the editor.",
+                            ),
+                            coolby::CoolbyMood::Happy,
+                            5,
+                        );
+                    }
+                    stt::LiveSttEvent::Transcript(chunk) => {
+                        if let Some(ref pid) = target_pid {
+                            self.insert_transcript_into_page(pid, &chunk);
+                        }
+                    }
+                    stt::LiveSttEvent::Error(err) => {
+                        self.stt_live = None;
+                        self.stt_live_rx = None;
+                        self.show_toast(err, true);
+                    }
+                    stt::LiveSttEvent::Stopped => {
+                        self.stt_live = None;
+                        self.stt_live_rx = None;
+                        if self.dirty {
+                            self.save_now();
+                        }
+                    }
+                }
+            }
+        }
+
         let Some(rx) = self.rx.as_ref() else {
             return;
         };
@@ -1160,7 +1247,368 @@ impl CatatanApp {
                 }
                 Err(e) => self.show_toast(e, true),
             },
+            AsyncAction::BackupFinished { result } => {
+                let lang = self.store.lang;
+                match result {
+                    Ok(summary) => {
+                        let fname = summary
+                            .path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("backup.monbackup");
+                        let msg = match lang {
+                            Lang::Id => format!(
+                                "Cadangan berhasil disimpan ke {fname} ({} buku, {} catatan, {} terenkripsi aman, {} media).",
+                                summary.book_count,
+                                summary.page_count,
+                                summary.locked_count,
+                                summary.media_count
+                            ),
+                            Lang::En => format!(
+                                "Backup saved to {fname} ({} books, {} notes, {} securely encrypted, {} media).",
+                                summary.book_count,
+                                summary.page_count,
+                                summary.locked_count,
+                                summary.media_count
+                            ),
+                        };
+                        if let Some(Modal::BackupRestore { busy, status, .. }) =
+                            self.modal.as_mut()
+                        {
+                            *busy = false;
+                            *status = Some(Ok(msg.clone()));
+                        }
+                        self.show_toast(msg, false);
+                    }
+                    Err(e) => {
+                        if let Some(Modal::BackupRestore { busy, status, .. }) =
+                            self.modal.as_mut()
+                        {
+                            *busy = false;
+                            *status = Some(Err(e.clone()));
+                        }
+                        self.show_toast(e, true);
+                    }
+                }
+            }
+            AsyncAction::RestorePicked { path, mode } => {
+                let lang = self.store.lang;
+                if !self.read_only_demo {
+                    self.save_now();
+                }
+                match backup::apply_restore(
+                    &mut self.store,
+                    &self.data_file,
+                    &media::media_dir(),
+                    &path,
+                    mode,
+                ) {
+                    Ok(summary) => {
+                        // Force all restored locked notes to require password unlock again.
+                        self.unlocked_pws.clear();
+                        self.unlock_input.clear();
+                        self.unlock_error = None;
+                        self.open_tabs.clear();
+                        self.selected_page = None;
+                        self.selected_book = self.store.books.first().map(|b| b.id.clone());
+                        self.selected_section = self
+                            .store
+                            .books
+                            .first()
+                            .and_then(|b| b.sections.iter().find(|s| !s.is_divider))
+                            .map(|s| s.id.clone());
+                        self.media_cache = media::MediaCache::default();
+                        self.dirty = true;
+                        self.save_now();
+                        let snap_note = if summary.safety_snapshot.is_some() {
+                            t(
+                                lang,
+                                " Salinan pengaman otomatis sebelum pemulihan telah dibuat.",
+                                " An automatic pre-restore safety snapshot was saved.",
+                            )
+                        } else {
+                            ""
+                        };
+                        let msg = match (lang, summary.mode) {
+                            (Lang::Id, backup::RestoreMode::Replace) => format!(
+                                "Pemulihan penuh berhasil ({} buku, {} catatan, {} tetap terenkripsi, {} media).{snap_note}",
+                                summary.book_count,
+                                summary.page_count,
+                                summary.locked_count,
+                                summary.media_restored
+                            ),
+                            (Lang::En, backup::RestoreMode::Replace) => format!(
+                                "Full restore complete ({} books, {} notes, {} remain encrypted, {} media).{snap_note}",
+                                summary.book_count,
+                                summary.page_count,
+                                summary.locked_count,
+                                summary.media_restored
+                            ),
+                            (Lang::Id, backup::RestoreMode::Merge) => format!(
+                                "Penggabungan cadangan selesai (+{} buku baru, +{} catatan baru, {} terenkripsi aman, {} media).{snap_note}",
+                                summary.book_count,
+                                summary.page_count,
+                                summary.locked_count,
+                                summary.media_restored
+                            ),
+                            (Lang::En, backup::RestoreMode::Merge) => format!(
+                                "Merge restore complete (+{} new books, +{} new notes, {} securely encrypted, {} media).{snap_note}",
+                                summary.book_count,
+                                summary.page_count,
+                                summary.locked_count,
+                                summary.media_restored
+                            ),
+                        };
+                        if let Some(Modal::BackupRestore { busy, status, .. }) =
+                            self.modal.as_mut()
+                        {
+                            *busy = false;
+                            *status = Some(Ok(msg.clone()));
+                        }
+                        self.show_toast(msg, false);
+                    }
+                    Err(e) => {
+                        if let Some(Modal::BackupRestore { busy, status, .. }) =
+                            self.modal.as_mut()
+                        {
+                            *busy = false;
+                            *status = Some(Err(e.clone()));
+                        }
+                        self.show_toast(e, true);
+                    }
+                }
+            }
+            AsyncAction::SttTranscribed { page_id, result } => {
+                self.stt_transcribing = false;
+                let lang = self.store.lang;
+                match result {
+                    Ok(transcript) => {
+                        if self.insert_transcript_into_page(&page_id, &transcript) {
+                            self.save_now();
+                            self.coolby.say(
+                                t(
+                                    lang,
+                                    "Suara berhasil diubah menjadi teks!",
+                                    "Voice transcribed into your note!",
+                                ),
+                                coolby::CoolbyMood::Happy,
+                                4,
+                            );
+                            self.show_toast(
+                                t(
+                                    lang,
+                                    "Transkripsi suara disisipkan ke catatan.",
+                                    "Speech transcription inserted into note.",
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(Modal::SpeechToText { status, .. }) = self.modal.as_mut() {
+                            *status = Some(Err(e.clone()));
+                        }
+                        self.show_toast(e, true);
+                    }
+                }
+            }
+            AsyncAction::SttInstalled { result } => {
+                let backend = stt::detect_backend(self.stt_model);
+                match result {
+                    Ok(msg) => {
+                        if let Some(Modal::SpeechToText {
+                            backend: b,
+                            installing,
+                            status,
+                        }) = self.modal.as_mut()
+                        {
+                            *b = backend;
+                            *installing = false;
+                            *status = Some(Ok(msg.clone()));
+                        }
+                        self.show_toast(msg, false);
+                    }
+                    Err(e) => {
+                        if let Some(Modal::SpeechToText {
+                            backend: b,
+                            installing,
+                            status,
+                        }) = self.modal.as_mut()
+                        {
+                            *b = backend;
+                            *installing = false;
+                            *status = Some(Err(e.clone()));
+                        }
+                        self.show_toast(e, true);
+                    }
+                }
+            }
         }
+    }
+
+    fn insert_transcript_into_page(&mut self, page_id: &str, transcript: &str) -> bool {
+        let mut inserted = false;
+        'find_stt: for book in &mut self.store.books {
+            for sec in &mut book.sections {
+                if let Some(page) = sec.pages.iter_mut().find(|p| p.id == page_id) {
+                    let body_ref = if page.locked {
+                        page.plain.get_or_insert_with(String::new)
+                    } else {
+                        &mut page.body
+                    };
+                    let prev = body_ref.clone();
+                    let to_insert = if body_ref.is_empty()
+                        || body_ref.ends_with('\n')
+                        || body_ref.ends_with(' ')
+                    {
+                        transcript.to_string()
+                    } else {
+                        format!(" {transcript}")
+                    };
+                    let new_pos = apply_editor_insert(
+                        body_ref,
+                        self.editor_cursor,
+                        EditorInsert::Raw(to_insert),
+                    );
+                    self.undo_stacks
+                        .entry(page_id.to_string())
+                        .or_insert_with(UndoHistory::new)
+                        .record(&prev, body_ref, true);
+                    self.editor_cursor = Some((new_pos, new_pos));
+                    self.pending_cursor_pos = Some(new_pos);
+                    page.updated = Some(model::now_stamp());
+                    inserted = true;
+                    break 'find_stt;
+                }
+            }
+        }
+        if inserted {
+            self.dirty = true;
+        }
+        inserted
+    }
+
+    fn start_stt_live(&mut self, ctx: &egui::Context) {
+        let lang = self.store.lang;
+        let Some(page_id) = self.selected_page.clone() else {
+            self.show_toast(
+                t(
+                    lang,
+                    "Buka catatan terlebih dahulu sebelum memulai dikte suara.",
+                    "Open a note first before starting live voice dictation.",
+                ),
+                true,
+            );
+            return;
+        };
+        match stt::start_live_streaming(page_id, self.stt_lang, self.stt_model, ctx.clone()) {
+            Ok((handle, rx)) => {
+                self.stt_live = Some(handle);
+                self.stt_live_rx = Some(rx);
+                self.coolby.say(
+                    t(
+                        lang,
+                        "Menyiapkan model Whisper untuk dikte live...",
+                        "Loading Whisper model for live dictation...",
+                    ),
+                    coolby::CoolbyMood::Normal,
+                    4,
+                );
+            }
+            Err(e) => self.show_toast(e, true),
+        }
+    }
+
+    fn stop_stt_live(&mut self) {
+        if let Some(live) = self.stt_live.take() {
+            live.stop();
+        }
+        let lang = self.store.lang;
+        self.show_toast(
+            t(
+                lang,
+                "Dikte live dihentikan.",
+                "Live dictation stopped.",
+            ),
+            false,
+        );
+    }
+
+    fn trigger_stt_transcribe_file(&mut self, ctx: &egui::Context) {
+        let Some(page_id) = self.selected_page.clone() else {
+            return;
+        };
+        let stt_lang = self.stt_lang;
+        let stt_model = self.stt_model;
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let ctx_clone = ctx.clone();
+        self.stt_transcribing = true;
+        std::thread::spawn(move || {
+            if let Some(audio_path) = ubuntu::pick_audio_file() {
+                let result = stt::transcribe_audio_file(&audio_path, stt_lang, stt_model);
+                let _ = tx.send(AsyncAction::SttTranscribed { page_id, result });
+            } else {
+                let _ = tx.send(AsyncAction::SttTranscribed {
+                    page_id,
+                    result: Err("Pemilihan berkas audio dibatalkan.".into()),
+                });
+            }
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn trigger_stt_install(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let result = stt::install_faster_whisper_engine();
+            let _ = tx.send(AsyncAction::SttInstalled { result });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn trigger_backup_save(&mut self, ctx: &egui::Context) {
+        // Re-encrypt any modified unlocked pages before snapshotting so ciphertexts are up to date
+        // and plaintext never touches the backup file.
+        self.sync_encrypted_pages();
+        let store_snapshot = self.store.clone();
+        let media_dir = media::media_dir();
+        let default_name = format!(
+            "my-only-notes-backup-{}",
+            chrono::Local::now().format("%Y%m%d-%H%M")
+        );
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(mut path) = ubuntu::pick_backup_save_file(&default_name) {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| !e.eq_ignore_ascii_case("monbackup") && !e.eq_ignore_ascii_case("json"))
+                    .unwrap_or(true)
+                {
+                    path.set_extension("monbackup");
+                }
+                let result = backup::write_backup_file(&store_snapshot, &media_dir, &path);
+                let _ = tx.send(AsyncAction::BackupFinished { result });
+                ctx_clone.request_repaint();
+            }
+        });
+    }
+
+    fn trigger_backup_restore(&mut self, ctx: &egui::Context, mode: backup::RestoreMode) {
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(path) = ubuntu::pick_backup_open_file() {
+                let _ = tx.send(AsyncAction::RestorePicked { path, mode });
+                ctx_clone.request_repaint();
+            }
+        });
     }
 
     fn relock_all(&mut self) {
@@ -1552,6 +2000,9 @@ impl eframe::App for CatatanApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(live) = self.stt_live.take() {
+            live.stop();
+        }
         if self.editing_meta {
             if let Some(p) = self.current_page_mut() {
                 if p.prune_empty_meta() {
@@ -1597,6 +2048,7 @@ impl CatatanApp {
         let mut trigger_change_pw = false;
         let mut trigger_duplicate = false;
         let mut trigger_ubuntu_setup = false;
+        let mut trigger_backup_modal = false;
         let mut trigger_claude = false;
         let mut trigger_toggle_coolby = false;
         let mut trigger_float_coolby = false;
@@ -1939,6 +2391,20 @@ impl CatatanApp {
                                         }
                                     },
                                 );
+                                if ui
+                                    .button(
+                                        RichText::new(t(
+                                            lang,
+                                            "Cadangkan & Pulihkan Data (Backup/Restore)...",
+                                            "Backup & Restore Data...",
+                                        ))
+                                        .color(pal.emerald),
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_backup_modal = true;
+                                    ui.close_menu();
+                                }
                                 if ui
                                     .button(t(
                                         lang,
@@ -2358,6 +2824,13 @@ impl CatatanApp {
         }
         if trigger_ubuntu_setup {
             self.open_modal(Modal::UbuntuSetup { status: None });
+        }
+        if trigger_backup_modal {
+            self.open_modal(Modal::BackupRestore {
+                mode: backup::RestoreMode::Merge,
+                busy: false,
+                status: None,
+            });
         }
         if trigger_claude {
             self.open_modal(Modal::ClaudeFormat {
@@ -3048,6 +3521,24 @@ impl CatatanApp {
                                         });
                                         ui.close_menu();
                                     }
+                                    if ui
+                                        .button(
+                                            RichText::new(t(
+                                                lang,
+                                                "Cadangkan & Pulihkan (Backup/Restore)...",
+                                                "Backup & Restore Data...",
+                                            ))
+                                            .color(pal.emerald),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_modal = Some(Modal::BackupRestore {
+                                            mode: backup::RestoreMode::Merge,
+                                            busy: false,
+                                            status: None,
+                                        });
+                                        ui.close_menu();
+                                    }
                                     let installed = ubuntu::is_desktop_installed();
                                     let ub_lbl = if installed {
                                         t(
@@ -3325,6 +3816,60 @@ impl CatatanApp {
                         open_modal = Some(Modal::Trash {
                             query: String::new(),
                         });
+                    }
+
+                    ui.add_space(2.0);
+
+                    // Sleek Project Timeline / Gantt Chart row (cross-notebook scheduling!)
+                    let gantt_count = gantt::count_global_timeline_items(&self.store);
+                    let gantt_w = ui.available_width();
+                    let (gantt_rect, gantt_resp) =
+                        ui.allocate_exact_size(Vec2::new(gantt_w, 32.0), Sense::click());
+                    let gantt_bg = if gantt_resp.hovered() {
+                        pal.bg_card_hover
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter()
+                        .rect_filled(gantt_rect, CornerRadius::same(9), gantt_bg);
+                    let gantt_ic = Rect::from_center_size(
+                        Pos2::new(gantt_rect.left() + 17.0, gantt_rect.center().y),
+                        Vec2::splat(14.0),
+                    );
+                    draw_gantt_icon(ui.painter(), gantt_ic, pal.accent);
+                    ui.painter().text(
+                        Pos2::new(gantt_rect.left() + 31.0, gantt_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        t(lang, "Timeline / Gantt", "Timeline / Gantt"),
+                        FontId::proportional(12.8),
+                        pal.text_secondary,
+                    );
+                    let gantt_badge_r = Rect::from_center_size(
+                        Pos2::new(gantt_rect.right() - 18.0, gantt_rect.center().y),
+                        Vec2::new(22.0, 18.0),
+                    );
+                    ui.painter()
+                        .rect_filled(gantt_badge_r, CornerRadius::same(9), pal.bg_input);
+                    ui.painter().text(
+                        gantt_badge_r.center(),
+                        Align2::CENTER_CENTER,
+                        gantt_count.to_string(),
+                        FontId::proportional(11.0),
+                        if gantt_count > 0 {
+                            pal.accent
+                        } else {
+                            pal.text_muted
+                        },
+                    );
+                    if gantt_resp
+                        .on_hover_text(t(
+                            lang,
+                            "Buka Gantt Chart & jadwal lintas buku catatan",
+                            "Open cross-notebook Gantt Chart & timeline scheduler",
+                        ))
+                        .clicked()
+                    {
+                        open_modal = Some(Modal::GlobalGantt);
                     }
                 });
 
@@ -4312,6 +4857,7 @@ impl CatatanApp {
         let mut trigger_new_page = false;
         let mut trigger_insert_img = false;
         let mut trigger_open_claude = false;
+        let mut trigger_stt_click = false;
         let mut trigger_open_reminder = false;
         let mut paste_clipboard_img = false;
         let mut page_edited = false;
@@ -5231,19 +5777,20 @@ impl CatatanApp {
                 if self.editor_mode != EditorMode::Rich {
                     Frame::new()
                         .fill(pal.bg_canvas)
-                        .inner_margin(Margin::symmetric(24, 10))
+                        .inner_margin(Margin::symmetric(16, 10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
+                            ui.spacing_mut().interact_size.y = 34.0;
+                            ui.horizontal_wrapped(|ui| {
                                 // Main unified rounded toolbar capsule with crisp hairline group dividers
                                 Frame::new()
                                     .fill(pal.bg_card)
                                     .stroke(Stroke::new(1.0_f32, pal.border))
                                     .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(8, 4))
+                                    .inner_margin(Margin::symmetric(6, 4))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                                            ui.spacing_mut().item_spacing = Vec2::new(1.5, 0.0);
 
                                             // Group 1: Undo / Redo vector icons
                                             if toolbar_icon_btn(
@@ -5600,6 +6147,42 @@ impl CatatanApp {
                                 {
                                     trigger_open_claude = true;
                                 }
+
+                                ui.add_space(6.0);
+
+                                // Offline & Live Streaming Speech-to-Text (Whisper) pill button
+                                let live_state = self
+                                    .stt_live
+                                    .as_ref()
+                                    .map(|h| (h.ready, h.elapsed_secs()));
+                                if live_state.is_some() {
+                                    ctx.request_repaint_after(Duration::from_millis(200));
+                                }
+                                let mic_tip = if live_state.is_some() {
+                                    t(
+                                        lang,
+                                        "Dikte live sedang berjalan — klik untuk berhenti",
+                                        "Live dictation is running — click to stop",
+                                    )
+                                } else {
+                                    t(
+                                        lang,
+                                        "Dikte Live Suara ke Teks (Whisper Offline)",
+                                        "Live Speech-to-Text Dictation (Offline Whisper)",
+                                    )
+                                };
+                                if mic_pill_btn(
+                                    ui,
+                                    pal,
+                                    lang,
+                                    live_state,
+                                    self.stt_transcribing,
+                                    mic_tip,
+                                )
+                                .clicked()
+                                {
+                                    trigger_stt_click = true;
+                                }
                             });
                         });
                 }
@@ -5935,6 +6518,46 @@ impl CatatanApp {
                                             } else {
                                                 self.editing_meta = true;
                                             }
+                                        }
+
+                                        // 1-Click Per-Note Gantt / Schedule toggle pill (+ Gantt / Gantt (N))
+                                        let gantt_n = page.gantt_tasks.len();
+                                        let gantt_lbl = if gantt_n > 0 {
+                                            format!("Gantt ({gantt_n})")
+                                        } else {
+                                            "+ Gantt".to_string()
+                                        };
+                                        let gantt_open = self.show_note_gantt;
+                                        let gantt_btn = egui::Button::new(
+                                            RichText::new(gantt_lbl).size(11.5).color(
+                                                if gantt_open || gantt_n > 0 {
+                                                    pal.emerald
+                                                } else {
+                                                    pal.text_secondary
+                                                },
+                                            ),
+                                        )
+                                        .fill(if gantt_open {
+                                            pal.emerald_soft
+                                        } else {
+                                            pal.bg_card
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            if gantt_open { pal.emerald } else { pal.border },
+                                        ))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .min_size(Vec2::new(0.0, META_ROW_H));
+                                        if ui
+                                            .add(gantt_btn)
+                                            .on_hover_text(t(
+                                                lang,
+                                                "Tampilkan atau kelola jadwal Gantt Chart pada catatan ini",
+                                                "Show or manage the Gantt Chart schedule for this note",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.show_note_gantt = !self.show_note_gantt;
                                         }
 
                                         if let Some(rem) = &reminder {
@@ -6468,6 +7091,28 @@ impl CatatanApp {
                                         }
                                     }
 
+                                    if self.show_note_gantt {
+                                        ui.add_space(10.0);
+                                        let def_col = note_color_hex
+                                            .as_deref()
+                                            .unwrap_or("#38BDF8");
+                                        let outcome = gantt::render_note_gantt(
+                                            ui,
+                                            pal,
+                                            lang,
+                                            &mut self.gantt_ui,
+                                            &mut page.gantt_tasks,
+                                            def_col,
+                                        );
+                                        if outcome.changed {
+                                            page.updated = Some(model::now_stamp());
+                                            page_edited = true;
+                                        }
+                                        if outcome.close_panel {
+                                            self.show_note_gantt = false;
+                                        }
+                                    }
+
                                     ui.add_space(10.0);
                                     ui.add(egui::Separator::default().spacing(8.0));
                                     ui.add_space(10.0);
@@ -6854,6 +7499,18 @@ impl CatatanApp {
                 error: None,
             });
         }
+        if trigger_stt_click {
+            if self.stt_live.is_some() {
+                self.stop_stt_live();
+            } else if !self.stt_transcribing {
+                let backend = stt::detect_backend(self.stt_model);
+                self.open_modal(Modal::SpeechToText {
+                    backend,
+                    installing: false,
+                    status: None,
+                });
+            }
+        }
         if let Some(pid) = tab_activate {
             self.open_page_tab(pid);
         }
@@ -6915,6 +7572,9 @@ impl CatatanApp {
             Modal::ClaudeFormat { .. } => 720.0_f32,
             Modal::Archive { .. } => 560.0_f32,
             Modal::Trash { .. } => 560.0_f32,
+            Modal::BackupRestore { .. } => 520.0_f32,
+            Modal::SpeechToText { .. } => 500.0_f32,
+            Modal::GlobalGantt => 920.0_f32,
             Modal::About => 440.0_f32,
             Modal::SetReminder { .. } => 420.0_f32,
             _ => 400.0_f32,
@@ -6936,12 +7596,20 @@ impl CatatanApp {
             Modal::SetReminder { .. } => "modal_set_reminder",
             Modal::Archive { .. } => "modal_archive",
             Modal::Trash { .. } => "modal_trash",
+            Modal::BackupRestore { .. } => "modal_backup_restore",
+            Modal::SpeechToText { .. } => "modal_speech_to_text",
+            Modal::GlobalGantt => "modal_global_gantt",
             Modal::About => "modal_about",
         };
         let mut trigger_scan_folder = false;
         let mut trigger_scan_files = false;
         let mut trigger_scan_ubuntu = false;
         let mut trigger_claude_gen: Option<usize> = None;
+        let mut trigger_backup_now = false;
+        let mut trigger_restore_now: Option<backup::RestoreMode> = None;
+        let mut trigger_stt_record = false;
+        let mut trigger_stt_file = false;
+        let mut trigger_stt_install_now = false;
 
         egui::Window::new(modal_id)
             .title_bar(false)
@@ -9456,6 +10124,538 @@ impl CatatanApp {
                         );
                     }
 
+                    Modal::BackupRestore { mode, busy, status } => {
+                        let (books_n, pages_n, locked_n) = backup::count_store_items(&self.store);
+                        ui.label(
+                            RichText::new(t(
+                                lang,
+                                "Cadangkan & Pulihkan Data",
+                                "Backup & Restore Data",
+                            ))
+                            .size(18.0)
+                            .strong()
+                            .color(pal.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t(
+                                lang,
+                                "Simpan seluruh buku, catatan, metadata, dan gambar dalam satu file portabel lintas OS.",
+                                "Save all books, notes, metadata, and images into one portable cross-platform file.",
+                            ))
+                            .size(12.5)
+                            .color(pal.text_muted),
+                        );
+                        ui.add_space(10.0);
+
+                        // Stats summary card
+                        Frame::new()
+                            .fill(pal.bg_card)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    stat_pill(
+                                        ui,
+                                        &format!(
+                                            "{books_n} {}",
+                                            t(lang, "Buku", "Books")
+                                        ),
+                                        pal.accent_soft,
+                                        pal.accent,
+                                    );
+                                    stat_pill(
+                                        ui,
+                                        &format!(
+                                            "{pages_n} {}",
+                                            t(lang, "Catatan", "Notes")
+                                        ),
+                                        pal.bg_input,
+                                        pal.text_primary,
+                                    );
+                                    stat_pill(
+                                        ui,
+                                        &format!(
+                                            "{locked_n} {}",
+                                            t(lang, "Terenkripsi AES-256", "AES-256 Encrypted")
+                                        ),
+                                        pal.emerald_soft,
+                                        pal.emerald,
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(t(
+                                        lang,
+                                        "Catatan yang dikunci tetap tersimpan sebagai ciphertext AES-256-GCM + salt PBKDF2 di file cadangan (tidak pernah teks biasa) dan dilengkapi verifikasi checksum SHA-256.",
+                                        "Locked notes stay AES-256-GCM encrypted with their PBKDF2 salt inside the backup file (never plaintext) and are protected by a SHA-256 integrity checksum.",
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.text_secondary),
+                                );
+                            });
+
+                        ui.add_space(12.0);
+
+                        // Backup action section
+                        Frame::new()
+                            .fill(pal.bg_input)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(t(
+                                        lang,
+                                        "1. Buat Cadangan (Backup)",
+                                        "1. Create Backup",
+                                    ))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(pal.text_primary),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(t(
+                                        lang,
+                                        "Mencadangkan semua buku, bagian, catatan, metadata, sampah, dan gambar terlampir ke satu file .monbackup.",
+                                        "Backs up all books, sections, notes, metadata, trash, and attached images into a single .monbackup file.",
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.text_muted),
+                                );
+                                ui.add_space(8.0);
+                                if ui
+                                    .add_enabled(
+                                        !*busy,
+                                        egui::Button::new(
+                                            RichText::new(t(
+                                                lang,
+                                                "Simpan File Cadangan (.monbackup)...",
+                                                "Save Backup File (.monbackup)...",
+                                            ))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                        )
+                                        .fill(pal.accent)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(220.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    *status = None;
+                                    trigger_backup_now = true;
+                                }
+                            });
+
+                        ui.add_space(10.0);
+
+                        // Restore action section
+                        Frame::new()
+                            .fill(pal.bg_input)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(t(
+                                        lang,
+                                        "2. Pulihkan dari Cadangan (Restore)",
+                                        "2. Restore from Backup",
+                                    ))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(pal.text_primary),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(
+                                        mode,
+                                        backup::RestoreMode::Merge,
+                                        t(
+                                            lang,
+                                            "Gabungkan (pertahankan catatan sekarang)",
+                                            "Merge (keep current notes)",
+                                        ),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(
+                                        mode,
+                                        backup::RestoreMode::Replace,
+                                        t(
+                                            lang,
+                                            "Ganti semua (buat salinan pengaman otomatis dulu)",
+                                            "Replace all (auto-saves a safety snapshot first)",
+                                        ),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                let restore_btn_col = if *mode == backup::RestoreMode::Replace {
+                                    pal.amber
+                                } else {
+                                    pal.emerald
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !*busy,
+                                        egui::Button::new(
+                                            RichText::new(t(
+                                                lang,
+                                                "Pilih File Cadangan & Pulihkan...",
+                                                "Choose Backup File & Restore...",
+                                            ))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(15, 23, 42)),
+                                        )
+                                        .fill(restore_btn_col)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(220.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    *status = None;
+                                    trigger_restore_now = Some(*mode);
+                                }
+                            });
+
+                        if let Some(res) = status.as_ref() {
+                            ui.add_space(10.0);
+                            let (bg, fg, msg) = match res {
+                                Ok(m) => (pal.emerald_soft, pal.emerald, m.as_str()),
+                                Err(e) => (pal.danger_soft, pal.danger, e.as_str()),
+                            };
+                            Frame::new()
+                                .fill(bg)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(RichText::new(msg).size(12.0).color(fg));
+                                });
+                        }
+
+                        ui.add_space(14.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 36.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(t(lang, "Tutup", "Close"))
+                                                .size(12.5)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .fill(pal.bg_card)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(86.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    keep_open = false;
+                                }
+                            },
+                        );
+                    }
+
+                    Modal::SpeechToText {
+                        backend,
+                        installing,
+                        status,
+                    } => {
+                        ui.label(
+                            RichText::new(t(
+                                lang,
+                                "Suara ke Teks (Offline Whisper)",
+                                "Speech-to-Text (Offline Whisper)",
+                            ))
+                            .size(18.0)
+                            .strong()
+                            .color(pal.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t(
+                                lang,
+                                "Dikte langsung dari mikrofon atau transkrip file audio ke catatan Anda 100% lokal (mendukung Bahasa Indonesia & Inggris).",
+                                "Dictate from your microphone or transcribe audio files directly into your note 100% locally (Indonesian & English).",
+                            ))
+                            .size(12.5)
+                            .color(pal.text_muted),
+                        );
+                        ui.add_space(10.0);
+
+                        // Engine status card
+                        let ready = backend.is_available();
+                        Frame::new()
+                            .fill(pal.bg_card)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if ready { pal.emerald } else { pal.amber },
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(t(lang, "Mesin STT:", "STT Engine:"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text_secondary),
+                                    );
+                                    stat_pill(
+                                        ui,
+                                        &backend.display_name(),
+                                        if ready {
+                                            pal.emerald_soft
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(251, 191, 36, 28)
+                                        },
+                                        if ready { pal.emerald } else { pal.amber },
+                                    );
+                                });
+                                if !ready {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(t(
+                                            lang,
+                                            "Belum ada mesin Whisper lokal terdeteksi. Anda dapat memasang Faster-Whisper otomatis (1 klik, terisolasi di folder data aplikasi).",
+                                            "No local Whisper engine detected yet. Install Faster-Whisper automatically in 1 click (isolated inside the app data folder).",
+                                        ))
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                    );
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add_enabled(
+                                            !*installing,
+                                            egui::Button::new(
+                                                RichText::new(if *installing {
+                                                    t(
+                                                        lang,
+                                                        "Memasang Faster-Whisper...",
+                                                        "Installing Faster-Whisper...",
+                                                    )
+                                                } else {
+                                                    t(
+                                                        lang,
+                                                        "Pasang Mesin Whisper Offline (1 Klik)",
+                                                        "Install Offline Whisper Engine (1-Click)",
+                                                    )
+                                                })
+                                                .size(12.0)
+                                                .strong()
+                                                .color(Color32::from_rgb(15, 23, 42)),
+                                            )
+                                            .fill(pal.amber)
+                                            .corner_radius(CornerRadius::same(8))
+                                            .min_size(Vec2::new(230.0, 32.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        *installing = true;
+                                        *status = None;
+                                        trigger_stt_install_now = true;
+                                    }
+                                }
+                            });
+
+                        ui.add_space(10.0);
+
+                        // Language & Model quality settings
+                        Frame::new()
+                            .fill(pal.bg_input)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(t(lang, "Bahasa:", "Language:"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text_secondary),
+                                    );
+                                    for l in [
+                                        stt::SttLanguage::Auto,
+                                        stt::SttLanguage::Indonesian,
+                                        stt::SttLanguage::English,
+                                    ] {
+                                        ui.selectable_value(&mut self.stt_lang, l, l.label());
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(t(lang, "Model:", "Model:"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text_secondary),
+                                    );
+                                    for m in [
+                                        stt::WhisperModel::Tiny,
+                                        stt::WhisperModel::Base,
+                                        stt::WhisperModel::Small,
+                                    ] {
+                                        ui.selectable_value(&mut self.stt_model, m, m.label());
+                                    }
+                                });
+                            });
+
+                        ui.add_space(12.0);
+
+                        // Primary actions: Live Microphone vs Audio File
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    ready && !*installing,
+                                    egui::Button::new(
+                                        RichText::new(t(
+                                            lang,
+                                            "● Mulai Dikte Live",
+                                            "● Start Live Dictation",
+                                        ))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                    )
+                                    .fill(if ready { pal.danger } else { pal.bg_card })
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(190.0, 36.0)),
+                                )
+                                .clicked()
+                            {
+                                trigger_stt_record = true;
+                                keep_open = false;
+                            }
+                            ui.add_space(6.0);
+                            if ui
+                                .add_enabled(
+                                    ready && !*installing,
+                                    egui::Button::new(
+                                        RichText::new(t(
+                                            lang,
+                                            "Transkrip File Audio...",
+                                            "Transcribe Audio File...",
+                                        ))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                    )
+                                    .fill(if ready { pal.accent } else { pal.bg_card })
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(180.0, 36.0)),
+                                )
+                                .clicked()
+                            {
+                                trigger_stt_file = true;
+                                keep_open = false;
+                            }
+                        });
+
+                        if let Some(res) = status.as_ref() {
+                            ui.add_space(10.0);
+                            let (bg, fg, msg) = match res {
+                                Ok(m) => (pal.emerald_soft, pal.emerald, m.as_str()),
+                                Err(e) => (pal.danger_soft, pal.danger, e.as_str()),
+                            };
+                            Frame::new()
+                                .fill(bg)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(RichText::new(msg).size(12.0).color(fg));
+                                });
+                        }
+
+                        ui.add_space(14.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 36.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(t(lang, "Tutup", "Close"))
+                                                .size(12.5)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .fill(pal.bg_card)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(86.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    keep_open = false;
+                                }
+                            },
+                        );
+                    }
+
+                    Modal::GlobalGantt => {
+                        let (changed, gantt_action) = gantt::render_global_gantt_modal(
+                            ui,
+                            pal,
+                            lang,
+                            &mut self.store,
+                            &mut self.gantt_ui,
+                        );
+                        if changed {
+                            self.dirty = true;
+                            self.save_now();
+                        }
+                        if let Some(gantt::GlobalGanttAction::JumpToPage {
+                            book_id,
+                            sec_id,
+                            page_id,
+                        }) = gantt_action
+                        {
+                            self.selected_book = Some(book_id);
+                            self.selected_section = Some(sec_id);
+                            self.select_page(Some(page_id));
+                            self.show_note_gantt = true;
+                            self.scroll_to_selected_page = true;
+                            keep_open = false;
+                        }
+                        ui.add_space(12.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 36.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(t(lang, "Tutup", "Close"))
+                                                .size(12.5)
+                                                .color(pal.text_secondary),
+                                        )
+                                        .fill(pal.bg_card)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(86.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    keep_open = false;
+                                }
+                            },
+                        );
+                    }
+
                     Modal::About => {
                         ui.vertical_centered(|ui| {
                             if let Some(tex) = &self.header_icon {
@@ -9560,6 +10760,21 @@ impl CatatanApp {
         }
         if let Some(pidx) = trigger_claude_gen {
             self.trigger_claude_generate(ctx, pidx);
+        }
+        if trigger_backup_now {
+            self.trigger_backup_save(ctx);
+        }
+        if let Some(mode) = trigger_restore_now {
+            self.trigger_backup_restore(ctx, mode);
+        }
+        if trigger_stt_record {
+            self.start_stt_live(ctx);
+        }
+        if trigger_stt_file {
+            self.trigger_stt_transcribe_file(ctx);
+        }
+        if trigger_stt_install_now {
+            self.trigger_stt_install(ctx);
         }
     }
 
@@ -11059,7 +12274,7 @@ fn toolbar_icon_btn(
 }
 
 fn ai_pill_btn(ui: &mut egui::Ui, pal: &Palette, tip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(66.0, 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(56.0, 34.0), Sense::click());
     let bg = if resp.hovered() {
         pal.accent_soft
     } else if pal.dark {
@@ -11075,18 +12290,141 @@ fn ai_pill_btn(ui: &mut egui::Ui, pal: &Palette, tip: &str) -> egui::Response {
         egui::StrokeKind::Inside,
     );
     let sp = Rect::from_center_size(
-        Pos2::new(rect.left() + 16.0, rect.center().y),
+        Pos2::new(rect.left() + 14.0, rect.center().y),
         Vec2::splat(13.0),
     );
     draw_sparkle_icon(ui.painter(), sp, Color32::from_rgb(176, 140, 255));
     ui.painter().text(
-        Pos2::new(rect.left() + 28.0, rect.center().y),
+        Pos2::new(rect.left() + 25.0, rect.center().y),
         Align2::LEFT_CENTER,
         "AI",
         FontId::proportional(13.0),
         pal.text_primary,
     );
     resp.on_hover_text(tip)
+}
+
+fn mic_pill_btn(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    lang: Lang,
+    live_state: Option<(bool, u64)>,
+    transcribing: bool,
+    tip: &str,
+) -> egui::Response {
+    let (label, bg, stroke_col, icon_col, txt_col, is_live_dot) =
+        if let Some((ready, secs)) = live_state {
+            if ready {
+                let lbl = format!("Live {:02}:{:02}", secs / 60, secs % 60);
+                (lbl, pal.danger_soft, pal.danger, pal.danger, pal.danger, true)
+            } else {
+                (
+                    t(lang, "Memuat...", "Loading...").to_string(),
+                    pal.accent_soft,
+                    pal.accent,
+                    pal.accent,
+                    pal.text_primary,
+                    false,
+                )
+            }
+        } else if transcribing {
+            (
+                t(lang, "Menyalin...", "Transcribing...").to_string(),
+                pal.accent_soft,
+                pal.accent,
+                pal.accent,
+                pal.text_primary,
+                false,
+            )
+        } else {
+            (
+                t(lang, "Suara", "Voice").to_string(),
+                pal.bg_card,
+                pal.border_strong,
+                pal.emerald,
+                pal.text_primary,
+                false,
+            )
+        };
+
+    // Dynamically measure the label width so text NEVER overflows the button border
+    // in any language or state ("Suara", "Voice", "Live 00:05", "Transcribing...").
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label, FontId::proportional(12.5), txt_col);
+    let w = (galley.size().x + 38.0).max(70.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+    let fill = if resp.hovered() && live_state.is_none() && !transcribing {
+        pal.bg_card_hover
+    } else {
+        bg
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.1_f32, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+    let icon_r = Rect::from_center_size(
+        Pos2::new(rect.left() + 15.0, rect.center().y),
+        Vec2::splat(13.0),
+    );
+    if is_live_dot {
+        ui.painter()
+            .circle_filled(icon_r.center(), 4.5, pal.danger);
+    } else {
+        draw_mic_icon(ui.painter(), icon_r, icon_col);
+    }
+    let text_pos = Pos2::new(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(text_pos, galley, txt_col);
+    resp.on_hover_text(tip)
+}
+
+fn draw_mic_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let cx = r.center().x;
+    let capsule = Rect::from_min_max(
+        Pos2::new(cx - 2.6, r.top() + 0.5),
+        Pos2::new(cx + 2.6, r.center().y + 1.8),
+    );
+    p.rect_filled(capsule, CornerRadius::same(3), c);
+    // U-shaped cradle around capsule
+    let arc_y = r.center().y + 1.5;
+    let pts = [
+        Pos2::new(cx - 4.6, arc_y - 1.5),
+        Pos2::new(cx - 4.0, arc_y + 1.8),
+        Pos2::new(cx, arc_y + 3.2),
+        Pos2::new(cx + 4.0, arc_y + 1.8),
+        Pos2::new(cx + 4.6, arc_y - 1.5),
+    ];
+    p.add(egui::Shape::line(pts.to_vec(), Stroke::new(1.3_f32, c)));
+    p.line_segment(
+        [Pos2::new(cx, arc_y + 3.2), Pos2::new(cx, r.bottom() - 0.5)],
+        Stroke::new(1.3_f32, c),
+    );
+    p.line_segment(
+        [
+            Pos2::new(cx - 3.0, r.bottom() - 0.5),
+            Pos2::new(cx + 3.0, r.bottom() - 0.5),
+        ],
+        Stroke::new(1.3_f32, c),
+    );
+}
+
+fn draw_gantt_icon(p: &egui::Painter, r: Rect, c: Color32) {
+    let h = (r.height() * 0.22).max(2.2);
+    let bars = [
+        (0.05, 0.55, 0.14),
+        (0.28, 0.85, 0.44),
+        (0.45, 0.95, 0.74),
+    ];
+    for (x0f, x1f, yf) in bars {
+        let br = Rect::from_min_max(
+            Pos2::new(r.left() + r.width() * x0f, r.top() + r.height() * yf),
+            Pos2::new(r.left() + r.width() * x1f, r.top() + r.height() * yf + h),
+        );
+        p.rect_filled(br, CornerRadius::same(2), c);
+    }
 }
 
 fn draw_sparkle_icon(p: &egui::Painter, r: Rect, c: Color32) {

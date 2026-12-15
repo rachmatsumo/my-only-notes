@@ -403,6 +403,154 @@ pub fn pick_export_file(default_name: &str, target_ext: &str) -> Option<PathBuf>
     dialog.save_file()
 }
 
+/// Opens native save-file dialog for creating a `.monbackup` backup file (Linux).
+#[cfg(target_os = "linux")]
+pub fn pick_backup_save_file(default_name: &str) -> Option<PathBuf> {
+    let safe = sanitize_filename(default_name);
+    let suggested = dirs::document_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(format!("{safe}.monbackup"));
+
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title=Simpan Cadangan My Only Notes",
+            &format!("--filename={}", suggested.display()),
+            "--file-filter=Cadangan My Only Notes (*.monbackup) | *.monbackup",
+            "--file-filter=Semua Berkas | *",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+        return None;
+    }
+
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getsavefilename", &suggested.to_string_lossy()])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
+/// Opens native save-file dialog for creating a `.monbackup` backup file (Windows/macOS).
+#[cfg(not(target_os = "linux"))]
+pub fn pick_backup_save_file(default_name: &str) -> Option<PathBuf> {
+    let safe = sanitize_filename(default_name);
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Simpan Cadangan My Only Notes")
+        .set_file_name(format!("{safe}.monbackup"))
+        .add_filter("Cadangan My Only Notes", &["monbackup", "json"]);
+    if let Some(dir) = dirs::document_dir().or_else(dirs::home_dir) {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file()
+}
+
+/// Opens native file chooser to pick a `.monbackup` (or raw `notebooks.json`) file to restore (Linux).
+#[cfg(target_os = "linux")]
+pub fn pick_backup_open_file() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Pilih File Cadangan untuk Dipulihkan",
+            "--file-filter=Cadangan My Only Notes (*.monbackup *.json) | *.monbackup *.json",
+            "--file-filter=Semua Berkas | *",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+        return None;
+    }
+
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getopenfilename", ".", "*.monbackup *.json"])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
+/// Opens native file chooser to pick a `.monbackup` (or raw `notebooks.json`) file to restore (Windows/macOS).
+#[cfg(not(target_os = "linux"))]
+pub fn pick_backup_open_file() -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Pilih File Cadangan untuk Dipulihkan")
+        .add_filter("Cadangan My Only Notes", &["monbackup", "json"]);
+    if let Some(dir) = dirs::document_dir().or_else(dirs::home_dir) {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.pick_file()
+}
+
+/// Opens native file chooser to pick an audio recording for Speech-to-Text transcription (Linux).
+#[cfg(target_os = "linux")]
+pub fn pick_audio_file() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Pilih Berkas Audio untuk Transkripsi",
+            "--file-filter=Audio (*.wav *.mp3 *.m4a *.ogg *.flac *.webm) | *.wav *.mp3 *.m4a *.ogg *.flac *.webm",
+            "--file-filter=Semua Berkas | *",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+        return None;
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getopenfilename", ".", "*.wav *.mp3 *.m4a *.ogg *.flac"])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
+/// Opens native file chooser to pick an audio recording for Speech-to-Text transcription (Windows/macOS).
+#[cfg(not(target_os = "linux"))]
+pub fn pick_audio_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Pilih Berkas Audio untuk Transkripsi")
+        .add_filter("Audio", &["wav", "mp3", "m4a", "ogg", "flac", "webm"])
+        .pick_file()
+}
+
 fn sanitize_filename(name: &str) -> String {
     let s: String = name
         .chars()

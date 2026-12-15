@@ -5,10 +5,11 @@
 //! and pulsing neon mint hover ring from `rachmatsumo/coolby`.
 
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, FontId, Pos2, Rect, TextureHandle, TextureOptions, Vec2,
+    self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Stroke, TextureHandle,
+    TextureOptions, Vec2,
 };
 
-use crate::coolby::CoolbyMood;
+use crate::coolby::{CoolbyMood, CoolbyScene, CoolbyWeather};
 
 const W: usize = 220;
 const H: usize = 286;
@@ -66,8 +67,13 @@ pub fn draw_coolby_sprite(
     blinking: bool,
     cool_hover: f32,
     has_reminder: bool,
+    scene: CoolbyScene,
+    weather: CoolbyWeather,
 ) {
-    let pose = if cool_hover > 0.35 && mood == CoolbyMood::Normal && !blinking {
+    let is_sleeping = scene == CoolbyScene::Sleep;
+    let pose = if is_sleeping {
+        SpritePose::Blink
+    } else if cool_hover > 0.35 && mood == CoolbyMood::Normal && !blinking {
         SpritePose::CoolHover
     } else if blinking {
         SpritePose::Blink
@@ -79,8 +85,20 @@ pub fn draw_coolby_sprite(
         }
     };
 
-    let bob_speed = if mood == CoolbyMood::Alert { 6.2 } else { 2.6 };
-    let bob_amp = if mood == CoolbyMood::Alert { 4.0 } else { 2.8 };
+    let bob_speed = if is_sleeping {
+        1.3
+    } else if mood == CoolbyMood::Alert {
+        6.2
+    } else {
+        2.6
+    };
+    let bob_amp = if is_sleeping {
+        1.4
+    } else if mood == CoolbyMood::Alert {
+        4.0
+    } else {
+        2.8
+    };
     let bob = (t * bob_speed).sin() * bob_amp;
 
     let sc = (rect.width() / 200.0).min(rect.height() / 260.0);
@@ -90,6 +108,9 @@ pub fn draw_coolby_sprite(
     let oy = rect.top() + (rect.height() - draw_h) * 0.5 + bob * sc;
     let img_rect = Rect::from_min_size(Pos2::new(ox, oy), Vec2::new(draw_w, draw_h));
 
+    // Weather umbrella / cloud backdrop behind/above antenna (matching rachmatsumo/coolby!)
+    draw_weather_effect(painter, ox, oy, sc, t, weather);
+
     let tex = sprites.get(pose);
     painter.image(
         tex.id(),
@@ -97,6 +118,9 @@ pub fn draw_coolby_sprite(
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,
     );
+
+    // Animated activity prop (6 auto-scenes + sleep Zzz from rachmatsumo/coolby)
+    draw_scene_prop(painter, ox, oy, sc, t, scene);
 
     if has_reminder {
         let badge_c = Pos2::new(ox + 162.0 * sc, oy + 58.0 * sc);
@@ -108,6 +132,262 @@ pub fn draw_coolby_sprite(
             FontId::proportional((12.5 * sc).max(9.0)),
             Color32::BLACK,
         );
+    }
+}
+
+fn draw_weather_effect(
+    painter: &egui::Painter,
+    ox: f32,
+    oy: f32,
+    sc: f32,
+    t: f32,
+    weather: CoolbyWeather,
+) {
+    match weather {
+        CoolbyWeather::Clear => {}
+        CoolbyWeather::Cloudy => {
+            let drift = (t * 0.7).sin() * 4.0 * sc;
+            let cx = ox + 148.0 * sc + drift;
+            let cy = oy + 24.0 * sc;
+            let col = Color32::from_rgba_unmultiplied(186, 204, 224, 150);
+            painter.circle_filled(Pos2::new(cx - 10.0 * sc, cy + 2.0 * sc), 9.0 * sc, col);
+            painter.circle_filled(Pos2::new(cx, cy - 2.0 * sc), 11.5 * sc, col);
+            painter.circle_filled(Pos2::new(cx + 11.0 * sc, cy + 2.0 * sc), 8.5 * sc, col);
+        }
+        CoolbyWeather::Rain => {
+            // Translucent umbrella canopy blooming from Coolby's antenna tip!
+            let tip = Pos2::new(ox + 100.0 * sc, oy + 12.0 * sc);
+            let mut arc_pts = Vec::with_capacity(17);
+            let rx = 68.0 * sc;
+            let ry = 22.0 * sc;
+            for i in 0..=16 {
+                let a = std::f32::consts::PI * (i as f32 / 16.0);
+                arc_pts.push(Pos2::new(
+                    tip.x - a.cos() * rx,
+                    tip.y + ry - a.sin() * ry,
+                ));
+            }
+            painter.add(egui::Shape::convex_polygon(
+                arc_pts.clone(),
+                Color32::from_rgba_unmultiplied(41, 245, 158, 52),
+                Stroke::new((1.5 * sc).max(1.0), Color32::from_rgba_unmultiplied(110, 248, 200, 195)),
+            ));
+            // Slanted animated raindrops around Coolby
+            let drop_col = Color32::from_rgba_unmultiplied(125, 211, 252, 165);
+            for i in 0..7 {
+                let phase = (t * 2.2 + i as f32 * 0.37) % 1.0;
+                let base_x = ox + (24.0 + i as f32 * 25.0) * sc;
+                let y0 = oy + (30.0 + phase * 195.0) * sc;
+                let x0 = base_x - phase * 18.0 * sc;
+                painter.line_segment(
+                    [Pos2::new(x0, y0), Pos2::new(x0 - 3.5 * sc, y0 + 11.0 * sc)],
+                    Stroke::new((1.2 * sc).max(0.8), drop_col),
+                );
+            }
+        }
+    }
+}
+
+fn draw_scene_prop(
+    painter: &egui::Painter,
+    ox: f32,
+    oy: f32,
+    sc: f32,
+    t: f32,
+    scene: CoolbyScene,
+) {
+    let mint = Color32::from_rgb(41, 245, 158);
+    let amber = Color32::from_rgb(250, 153, 31);
+    let glass = Color32::from_rgba_unmultiplied(15, 23, 38, 225);
+    match scene {
+        CoolbyScene::Stand => {}
+        CoolbyScene::Work => {
+            // Glowing mini dark-glass laptop in front of Coolby
+            let screen = Rect::from_min_size(
+                Pos2::new(ox + 58.0 * sc, oy + 148.0 * sc),
+                Vec2::new(84.0 * sc, 46.0 * sc),
+            );
+            painter.rect_filled(screen, CornerRadius::same((5.0 * sc) as u8), glass);
+            painter.rect_stroke(
+                screen,
+                CornerRadius::same((5.0 * sc) as u8),
+                Stroke::new((1.2 * sc).max(0.9), mint.linear_multiply(0.8)),
+                egui::StrokeKind::Inside,
+            );
+            for row in 0..3 {
+                let y = screen.top() + (11.0 + row as f32 * 10.0) * sc;
+                let pulse = ((t * 4.0 + row as f32 * 1.4).sin() * 0.5 + 0.5) * 16.0;
+                let w = (36.0 + pulse) * sc;
+                painter.line_segment(
+                    [Pos2::new(screen.left() + 10.0 * sc, y), Pos2::new(screen.left() + 10.0 * sc + w, y)],
+                    Stroke::new((2.2 * sc).max(1.2), mint),
+                );
+            }
+            let base = Rect::from_min_size(
+                Pos2::new(ox + 50.0 * sc, oy + 194.0 * sc),
+                Vec2::new(100.0 * sc, 7.0 * sc),
+            );
+            painter.rect_filled(
+                base,
+                CornerRadius::same((3.0 * sc) as u8),
+                Color32::from_rgb(148, 163, 184),
+            );
+        }
+        CoolbyScene::Analyze => {
+            // Floating holographic analytics chart
+            let holo = Rect::from_min_size(
+                Pos2::new(ox + 124.0 * sc, oy + 116.0 * sc),
+                Vec2::new(66.0 * sc, 52.0 * sc),
+            );
+            painter.rect_filled(
+                holo,
+                CornerRadius::same((6.0 * sc) as u8),
+                Color32::from_rgba_unmultiplied(15, 32, 48, 210),
+            );
+            painter.rect_stroke(
+                holo,
+                CornerRadius::same((6.0 * sc) as u8),
+                Stroke::new((1.2 * sc).max(0.9), Color32::from_rgb(56, 189, 248)),
+                egui::StrokeKind::Inside,
+            );
+            for i in 0..4 {
+                let h = (14.0 + ((t * 2.5 + i as f32 * 1.3).sin() * 0.5 + 0.5) * 22.0) * sc;
+                let bx = holo.left() + (9.0 + i as f32 * 13.0) * sc;
+                let bar = Rect::from_min_max(
+                    Pos2::new(bx, holo.bottom() - 8.0 * sc - h),
+                    Pos2::new(bx + 8.0 * sc, holo.bottom() - 8.0 * sc),
+                );
+                let col = if i % 2 == 0 {
+                    mint
+                } else {
+                    Color32::from_rgb(56, 189, 248)
+                };
+                painter.rect_filled(bar, CornerRadius::same(2), col);
+            }
+        }
+        CoolbyScene::Coffee => {
+            // Steaming ceramic coffee mug
+            let cup = Rect::from_min_size(
+                Pos2::new(ox + 136.0 * sc, oy + 152.0 * sc),
+                Vec2::new(34.0 * sc, 30.0 * sc),
+            );
+            painter.rect_filled(
+                cup,
+                CornerRadius::same((6.0 * sc) as u8),
+                Color32::from_rgb(241, 245, 249),
+            );
+            painter.rect_stroke(
+                cup,
+                CornerRadius::same((6.0 * sc) as u8),
+                Stroke::new((1.2 * sc).max(0.9), amber),
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_stroke(
+                Pos2::new(cup.right() + 3.0 * sc, cup.center().y),
+                6.5 * sc,
+                Stroke::new((2.2 * sc).max(1.2), Color32::from_rgb(226, 232, 240)),
+            );
+            // Animated rising steam wisps
+            for i in 0..2 {
+                let phase = (t * 1.4 + i as f32 * 0.5) % 1.0;
+                let sx = cup.left() + (11.0 + i as f32 * 12.0) * sc + (t * 3.0 + i as f32).sin() * 2.5 * sc;
+                let sy = cup.top() - (4.0 + phase * 18.0) * sc;
+                let alpha = ((1.0 - phase) * 180.0) as u8;
+                painter.circle_filled(
+                    Pos2::new(sx, sy),
+                    (3.2 * sc).max(1.5),
+                    Color32::from_rgba_unmultiplied(248, 250, 252, alpha),
+                );
+            }
+        }
+        CoolbyScene::Read => {
+            // Open mini book held in front of Coolby
+            let left_pg = Rect::from_min_size(
+                Pos2::new(ox + 64.0 * sc, oy + 158.0 * sc),
+                Vec2::new(35.0 * sc, 36.0 * sc),
+            );
+            let right_pg = Rect::from_min_size(
+                Pos2::new(ox + 101.0 * sc, oy + 158.0 * sc),
+                Vec2::new(35.0 * sc, 36.0 * sc),
+            );
+            let cover = Color32::from_rgb(56, 189, 248);
+            painter.rect_filled(left_pg, CornerRadius::same(3), Color32::from_rgb(248, 250, 252));
+            painter.rect_filled(right_pg, CornerRadius::same(3), Color32::from_rgb(241, 245, 249));
+            painter.rect_stroke(left_pg, CornerRadius::same(3), Stroke::new((1.4 * sc).max(1.0), cover), egui::StrokeKind::Inside);
+            painter.rect_stroke(right_pg, CornerRadius::same(3), Stroke::new((1.4 * sc).max(1.0), cover), egui::StrokeKind::Inside);
+            for r in 0..3 {
+                let y = left_pg.top() + (9.0 + r as f32 * 8.0) * sc;
+                painter.line_segment(
+                    [Pos2::new(left_pg.left() + 5.0 * sc, y), Pos2::new(left_pg.right() - 5.0 * sc, y)],
+                    Stroke::new((1.2 * sc).max(0.8), Color32::from_rgb(148, 163, 184)),
+                );
+                painter.line_segment(
+                    [Pos2::new(right_pg.left() + 5.0 * sc, y), Pos2::new(right_pg.right() - 5.0 * sc, y)],
+                    Stroke::new((1.2 * sc).max(0.8), Color32::from_rgb(148, 163, 184)),
+                );
+            }
+        }
+        CoolbyScene::Game => {
+            // Retro dark-glass gamepad controller
+            let pad = Rect::from_min_size(
+                Pos2::new(ox + 62.0 * sc, oy + 162.0 * sc),
+                Vec2::new(76.0 * sc, 32.0 * sc),
+            );
+            painter.rect_filled(pad, CornerRadius::same((12.0 * sc) as u8), glass);
+            painter.rect_stroke(
+                pad,
+                CornerRadius::same((12.0 * sc) as u8),
+                Stroke::new((1.3 * sc).max(1.0), mint),
+                egui::StrokeKind::Inside,
+            );
+            // D-pad on left
+            let dp = Pos2::new(pad.left() + 20.0 * sc, pad.center().y);
+            painter.line_segment(
+                [Pos2::new(dp.x - 6.0 * sc, dp.y), Pos2::new(dp.x + 6.0 * sc, dp.y)],
+                Stroke::new((2.5 * sc).max(1.4), Color32::from_rgb(203, 213, 225)),
+            );
+            painter.line_segment(
+                [Pos2::new(dp.x, dp.y - 6.0 * sc), Pos2::new(dp.x, dp.y + 6.0 * sc)],
+                Stroke::new((2.5 * sc).max(1.4), Color32::from_rgb(203, 213, 225)),
+            );
+            // Glowing buttons on right
+            painter.circle_filled(Pos2::new(pad.right() - 22.0 * sc, pad.center().y - 3.5 * sc), 3.4 * sc, amber);
+            painter.circle_filled(Pos2::new(pad.right() - 14.0 * sc, pad.center().y + 3.5 * sc), 3.4 * sc, mint);
+        }
+        CoolbyScene::Drone => {
+            // Animated orbiting mini quad-drone above Coolby's right shoulder
+            let dx = ox + 158.0 * sc + (t * 2.2).cos() * 14.0 * sc;
+            let dy = oy + 46.0 * sc + (t * 3.4).sin() * 8.0 * sc;
+            let body = Rect::from_center_size(Pos2::new(dx, dy), Vec2::new(28.0 * sc, 9.0 * sc));
+            painter.rect_filled(body, CornerRadius::same(4), glass);
+            painter.rect_stroke(body, CornerRadius::same(4), Stroke::new((1.1 * sc).max(0.8), mint), egui::StrokeKind::Inside);
+            // Spinning rotors
+            let rotor_w = (9.0 + (t * 24.0).sin().abs() * 4.0) * sc;
+            for side in [-1.0_f32, 1.0_f32] {
+                let rx = dx + side * 14.0 * sc;
+                painter.line_segment(
+                    [Pos2::new(rx - rotor_w * 0.5, dy - 7.0 * sc), Pos2::new(rx + rotor_w * 0.5, dy - 7.0 * sc)],
+                    Stroke::new((1.6 * sc).max(1.0), Color32::from_rgb(148, 163, 184)),
+                );
+            }
+            painter.circle_filled(Pos2::new(dx, dy), 2.6 * sc, amber);
+        }
+        CoolbyScene::Sleep => {
+            // Drifting peaceful Zzz bubbles
+            for (i, ch) in ["z", "Z"].iter().enumerate() {
+                let phase = (t * 0.7 + i as f32 * 0.5) % 1.0;
+                let zx = ox + (146.0 + i as f32 * 14.0 + phase * 10.0) * sc;
+                let zy = oy + (74.0 - phase * 34.0) * sc;
+                let alpha = ((1.0 - phase) * 230.0) as u8;
+                painter.text(
+                    Pos2::new(zx, zy),
+                    Align2::CENTER_CENTER,
+                    *ch,
+                    FontId::proportional(((13.0 + i as f32 * 4.0) * sc).max(9.0)),
+                    Color32::from_rgba_unmultiplied(125, 211, 252, alpha),
+                );
+            }
+        }
     }
 }
 

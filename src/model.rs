@@ -185,6 +185,29 @@ pub struct NoteMeta {
     pub value: String,
 }
 
+/// A scheduled task or milestone rendered on the interactive Gantt chart / timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GanttTask {
+    pub id: String,
+    pub title: String,
+    /// Start date in `"YYYY-MM-DD"` format.
+    pub start: String,
+    /// Inclusive end date in `"YYYY-MM-DD"` format.
+    pub end: String,
+    /// Completion percentage (`0..=100`).
+    #[serde(default)]
+    pub progress: u8,
+    /// Optional assignee / PIC / owner.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    /// Bar accent color hex (e.g. `"#38BDF8"`).
+    #[serde(default = "default_section_color")]
+    pub color: String,
+    /// Renders as a milestone diamond marker on the timeline when `true`.
+    #[serde(default)]
+    pub milestone: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page {
     pub id: String,
@@ -212,6 +235,9 @@ pub struct Page {
     /// Deadline, Reference, Tag, or any custom field). Empty unless explicitly added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub meta: Vec<NoteMeta>,
+    /// Optional project schedule / timeline tasks rendered in the interactive Gantt chart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gantt_tasks: Vec<GanttTask>,
     /// Decrypted plaintext kept only in memory while unlocked for the session.
     #[serde(skip)]
     pub plain: Option<String>,
@@ -265,6 +291,7 @@ pub fn new_page(title: impl Into<String>, body: impl Into<String>) -> Page {
         color: None,
         reminder: None,
         meta: Vec::new(),
+        gantt_tasks: Vec::new(),
         plain: None,
     }
 }

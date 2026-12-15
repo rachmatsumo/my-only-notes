@@ -3,8 +3,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Id, Key, Margin, Pos2, RichText, Sense, Stroke, TextEdit,
-    Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Margin, Pos2, Rect, RichText,
+    Sense, Stroke, TextEdit, Vec2,
 };
 
 use crate::coolby_art::{draw_coolby_sprite, CoolbySprites};
@@ -13,15 +13,393 @@ use crate::model::{self, NotebookStore};
 use crate::theme::{apply_theme, Palette};
 use crate::ubuntu;
 
-// Exact Coolby Design System colors matching coolby_preview.png / art.py
+// Exact Coolby Design System colors matching rachmatsumo/coolby art.py
 const LED_MINT: Color32 = Color32::from_rgb(41, 245, 158);
 const AMBER: Color32 = Color32::from_rgb(250, 153, 31);
+const SKY_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
+
+/// Authentic Coolby conversational phrases from `rachmatsumo/coolby/pet.py`.
+const COOLBY_PHRASES_ID: &[&str] = &[
+    "Halo, aku coolby.",
+    "Waktunya istirahat sejenak.",
+    "Mau lanjut fokus lagi nanti?",
+    "Sudah minum air?",
+    "Semangat ya, bos.",
+    "Jangan lupa istirahat.",
+    "Aku temani mejamu.",
+    "Bip bop.",
+    "Regangkan badan dulu yuk.",
+    "Kamu hebat hari ini.",
+];
+
+const COOLBY_PHRASES_EN: &[&str] = &[
+    "Hi, I'm Coolby.",
+    "Time for a quick break?",
+    "Ready for another focus session?",
+    "Have you had some water?",
+    "Keep going, boss!",
+    "Don't forget to rest.",
+    "Keeping your desk company.",
+    "Beep boop.",
+    "Let's stretch for a moment!",
+    "You're doing great today.",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoolbyMood {
     Normal,
     Happy,
     Alert,
+}
+
+/// Authentic Coolby activity scenes from `rachmatsumo/coolby/pet.py`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoolbyScene {
+    Stand,
+    Work,
+    Analyze,
+    Coffee,
+    Read,
+    Game,
+    Drone,
+    Sleep,
+}
+
+pub const AUTO_SCENES: &[CoolbyScene] = &[
+    CoolbyScene::Work,
+    CoolbyScene::Analyze,
+    CoolbyScene::Coffee,
+    CoolbyScene::Read,
+    CoolbyScene::Game,
+    CoolbyScene::Drone,
+];
+
+pub const ALL_SCENES: &[CoolbyScene] = &[
+    CoolbyScene::Stand,
+    CoolbyScene::Work,
+    CoolbyScene::Analyze,
+    CoolbyScene::Coffee,
+    CoolbyScene::Read,
+    CoolbyScene::Game,
+    CoolbyScene::Drone,
+    CoolbyScene::Sleep,
+];
+
+impl CoolbyScene {
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            CoolbyScene::Stand => t(lang, "Normal", "Normal"),
+            CoolbyScene::Work => t(lang, "Bekerja (Laptop)", "Working (Laptop)"),
+            CoolbyScene::Analyze => t(lang, "Menganalisis Grafik", "Analyzing Charts"),
+            CoolbyScene::Coffee => t(lang, "Istirahat Kopi", "Coffee Break"),
+            CoolbyScene::Read => t(lang, "Membaca Buku", "Reading Book"),
+            CoolbyScene::Game => t(lang, "Bermain Game", "Playing Game"),
+            CoolbyScene::Drone => t(lang, "Main Mini Drone", "Flying Mini Drone"),
+            CoolbyScene::Sleep => t(lang, "Tidur", "Sleeping"),
+        }
+    }
+
+    pub fn remark(self, lang: Lang) -> &'static str {
+        match self {
+            CoolbyScene::Stand => t(lang, "Siap bekerja!", "Ready to work!"),
+            CoolbyScene::Work => t(lang, "Lagi fokus ngetik di laptop.", "Typing away on my laptop."),
+            CoolbyScene::Analyze => t(lang, "Menganalisis grafik data dulu.", "Analyzing some holographic charts."),
+            CoolbyScene::Coffee => t(lang, "Saatnya istirahat kopi sebentar.", "Time for a quick coffee break."),
+            CoolbyScene::Read => t(lang, "Lagi baca buku biar tambah wawasan.", "Reading a good book."),
+            CoolbyScene::Game => t(lang, "Main game sebentar biar segar.", "Quick gaming break to recharge."),
+            CoolbyScene::Drone => t(lang, "Lagi uji coba mini drone.", "Testing out my mini drone!"),
+            CoolbyScene::Sleep => t(lang, "Zzz... tidur sebentar ya.", "Zzz... taking a quick nap."),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoolbyWeather {
+    Clear,
+    Cloudy,
+    Rain,
+}
+
+impl CoolbyWeather {
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            CoolbyWeather::Clear => t(lang, "Cerah", "Clear"),
+            CoolbyWeather::Cloudy => t(lang, "Berawan", "Cloudy"),
+            CoolbyWeather::Rain => t(lang, "Hujan (Payung)", "Rain (Umbrella)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoolbyPanelTab {
+    Notes,
+    Focus,
+    Game,
+    Activities,
+}
+
+/// Pomodoro focus timer matching `rachmatsumo/coolby` overlay widget.
+#[derive(Debug, Clone)]
+pub struct PomodoroState {
+    pub total_secs: u32,
+    pub remaining_secs: u32,
+    pub running: bool,
+    pub is_break: bool,
+    pub completed_focus: u32,
+    pub last_tick: Instant,
+}
+
+impl Default for PomodoroState {
+    fn default() -> Self {
+        Self {
+            total_secs: 25 * 60,
+            remaining_secs: 25 * 60,
+            running: false,
+            is_break: false,
+            completed_focus: 0,
+            last_tick: Instant::now(),
+        }
+    }
+}
+
+impl PomodoroState {
+    pub fn set_preset(&mut self, mins: u32, is_break: bool) {
+        self.total_secs = mins * 60;
+        self.remaining_secs = mins * 60;
+        self.running = false;
+        self.is_break = is_break;
+        self.last_tick = Instant::now();
+    }
+
+    /// Advances the timer by elapsed whole seconds; returns `true` on the tick it hits 0.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if !self.running {
+            self.last_tick = now;
+            return false;
+        }
+        let elapsed = now.saturating_duration_since(self.last_tick).as_secs() as u32;
+        if elapsed == 0 {
+            return false;
+        }
+        self.last_tick = now;
+        if elapsed >= self.remaining_secs {
+            self.remaining_secs = 0;
+            self.running = false;
+            if !self.is_break {
+                self.completed_focus += 1;
+            }
+            true
+        } else {
+            self.remaining_secs -= elapsed;
+            false
+        }
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.total_secs == 0 {
+            return 0.0;
+        }
+        1.0 - (self.remaining_secs as f32 / self.total_secs as f32)
+    }
+}
+
+/// Live CPU / RAM / Disk percentages matching `rachmatsumo/coolby` System Monitor HUD.
+#[derive(Debug, Clone)]
+pub struct SystemMonitorState {
+    pub cpu_pct: f32,
+    pub ram_pct: f32,
+    pub disk_pct: f32,
+    last_sample: Instant,
+    prev_cpu: Option<(u64, u64)>,
+}
+
+impl Default for SystemMonitorState {
+    fn default() -> Self {
+        let mut s = Self {
+            cpu_pct: 0.0,
+            ram_pct: 0.0,
+            disk_pct: 0.0,
+            last_sample: Instant::now() - Duration::from_secs(10),
+            prev_cpu: None,
+        };
+        s.refresh_if_due();
+        s
+    }
+}
+
+impl SystemMonitorState {
+    pub fn refresh_if_due(&mut self) {
+        if self.last_sample.elapsed() < Duration::from_millis(2200) {
+            return;
+        }
+        self.last_sample = Instant::now();
+        #[cfg(target_os = "linux")]
+        {
+            // CPU from /proc/stat
+            if let Ok(raw) = std::fs::read_to_string("/proc/stat") {
+                if let Some(first) = raw.lines().next() {
+                    let nums: Vec<u64> = first
+                        .split_whitespace()
+                        .skip(1)
+                        .filter_map(|s| s.parse::<u64>().ok())
+                        .collect();
+                    if nums.len() >= 4 {
+                        let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+                        let total: u64 = nums.iter().sum();
+                        if let Some((p_idle, p_total)) = self.prev_cpu {
+                            let d_total = total.saturating_sub(p_total);
+                            let d_idle = idle.saturating_sub(p_idle);
+                            if d_total > 0 {
+                                self.cpu_pct =
+                                    ((d_total - d_idle) as f32 / d_total as f32 * 100.0)
+                                        .clamp(0.0, 100.0);
+                            }
+                        }
+                        self.prev_cpu = Some((idle, total));
+                    }
+                }
+            }
+            // RAM from /proc/meminfo
+            if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
+                let mut total_kb = 0u64;
+                let mut avail_kb = 0u64;
+                for line in raw.lines() {
+                    if let Some(rest) = line.strip_prefix("MemTotal:") {
+                        total_kb = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                    } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                        avail_kb = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                    }
+                }
+                if total_kb > 0 {
+                    let used = total_kb.saturating_sub(avail_kb);
+                    self.ram_pct = (used as f32 / total_kb as f32 * 100.0).clamp(0.0, 100.0);
+                }
+            }
+            // Root disk usage via `df -P /`
+            if let Ok(out) = Command::new("df").args(["-P", "/"]).output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    if let Some(line) = txt.lines().nth(1) {
+                        for tok in line.split_whitespace() {
+                            if let Some(pct) = tok.strip_suffix('%') {
+                                if let Ok(v) = pct.parse::<f32>() {
+                                    self.disk_pct = v.clamp(0.0, 100.0);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Playable Tic-Tac-Toe mini-game vs Coolby (`rachmatsumo/coolby/tictactoe.py`).
+#[derive(Debug, Clone, Default)]
+pub struct TicTacToeState {
+    /// 0 = empty, 1 = Player (X), 2 = Coolby (O)
+    pub board: [u8; 9],
+    pub winner: Option<u8>, // Some(1) player, Some(2) coolby, Some(0) draw
+    pub player_wins: u32,
+    pub coolby_wins: u32,
+    pub draws: u32,
+}
+
+impl TicTacToeState {
+    pub fn reset_board(&mut self) {
+        self.board = [0; 9];
+        self.winner = None;
+    }
+
+    pub fn play_player_move(&mut self, idx: usize) -> Option<u8> {
+        if idx >= 9 || self.board[idx] != 0 || self.winner.is_some() {
+            return None;
+        }
+        self.board[idx] = 1;
+        if let Some(w) = Self::check_winner(&self.board) {
+            self.record_outcome(w);
+            return Some(w);
+        }
+        // Coolby AI move (smart: win -> block -> center -> corner -> side)
+        if let Some(ai_idx) = Self::best_ai_move(&self.board) {
+            self.board[ai_idx] = 2;
+            if let Some(w) = Self::check_winner(&self.board) {
+                self.record_outcome(w);
+                return Some(w);
+            }
+        }
+        None
+    }
+
+    fn record_outcome(&mut self, w: u8) {
+        self.winner = Some(w);
+        match w {
+            1 => self.player_wins += 1,
+            2 => self.coolby_wins += 1,
+            _ => self.draws += 1,
+        }
+    }
+
+    pub fn check_winner(b: &[u8; 9]) -> Option<u8> {
+        const LINES: [[usize; 3]; 8] = [
+            [0, 1, 2],
+            [3, 4, 5],
+            [6, 7, 8],
+            [0, 3, 6],
+            [1, 4, 7],
+            [2, 5, 8],
+            [0, 4, 8],
+            [2, 4, 6],
+        ];
+        for [a, c, d] in LINES {
+            if b[a] != 0 && b[a] == b[c] && b[c] == b[d] {
+                return Some(b[a]);
+            }
+        }
+        if b.iter().all(|&v| v != 0) {
+            return Some(0); // draw
+        }
+        None
+    }
+
+    pub fn best_ai_move(b: &[u8; 9]) -> Option<usize> {
+        // 1. Take winning move if available
+        for i in 0..9 {
+            if b[i] == 0 {
+                let mut test = *b;
+                test[i] = 2;
+                if Self::check_winner(&test) == Some(2) {
+                    return Some(i);
+                }
+            }
+        }
+        // 2. Block player's immediate winning move
+        for i in 0..9 {
+            if b[i] == 0 {
+                let mut test = *b;
+                test[i] = 1;
+                if Self::check_winner(&test) == Some(1) {
+                    return Some(i);
+                }
+            }
+        }
+        // 3. Center, corners, then sides
+        for &pref in &[4, 0, 2, 6, 8, 1, 3, 5, 7] {
+            if b[pref] == 0 {
+                return Some(pref);
+            }
+        }
+        None
+    }
 }
 
 pub enum CoolbyEvent {
@@ -37,6 +415,7 @@ pub enum CoolbyEvent {
 pub struct CoolbyPet {
     pub pos: Option<Pos2>,
     pub panel_open: bool,
+    pub panel_tab: CoolbyPanelTab,
     pub quick_title: String,
     pub quick_body: String,
     pub quick_rem_text: String,
@@ -45,6 +424,15 @@ pub struct CoolbyPet {
     pub mood_until: Instant,
     pub speech: String,
     pub speech_until: Instant,
+    pub scene: CoolbyScene,
+    pub weather: CoolbyWeather,
+    pub auto_activity: bool,
+    pub next_auto_scene_at: Instant,
+    pub auto_scene_cursor: usize,
+    pub phrase_cursor: usize,
+    pub pomodoro: PomodoroState,
+    pub sys_mon: SystemMonitorState,
+    pub ttt: TicTacToeState,
     pub t0: Instant,
     pub next_blink: f32,
     pub blink_end: f32,
@@ -58,14 +446,24 @@ impl Default for CoolbyPet {
         Self {
             pos: None,
             panel_open: false,
+            panel_tab: CoolbyPanelTab::Notes,
             quick_title: String::new(),
             quick_body: String::new(),
             quick_rem_text: String::new(),
             quick_rem_mins: 15,
             mood: CoolbyMood::Normal,
             mood_until: now,
-            speech: "Halo! Aku Coolby. Klik aku untuk catatan & pengingat cepat.".into(),
+            speech: "Halo! Aku Coolby. Klik aku untuk catatan, Pomodoro & game.".into(),
             speech_until: now + Duration::from_secs(7),
+            scene: CoolbyScene::Stand,
+            weather: CoolbyWeather::Clear,
+            auto_activity: true,
+            next_auto_scene_at: now + Duration::from_secs(40),
+            auto_scene_cursor: 0,
+            phrase_cursor: 0,
+            pomodoro: PomodoroState::default(),
+            sys_mon: SystemMonitorState::default(),
+            ttt: TicTacToeState::default(),
             t0: now,
             next_blink: 3.2,
             blink_end: 0.0,
@@ -82,6 +480,56 @@ impl CoolbyPet {
         self.speech_until = now + Duration::from_secs(secs);
         self.mood = mood;
         self.mood_until = now + Duration::from_secs(secs);
+    }
+
+    pub fn say_random_phrase(&mut self, lang: Lang) {
+        let list = if lang == Lang::Id {
+            COOLBY_PHRASES_ID
+        } else {
+            COOLBY_PHRASES_EN
+        };
+        let phrase = list[self.phrase_cursor % list.len()];
+        self.phrase_cursor = self.phrase_cursor.wrapping_add(1);
+        self.say(phrase, CoolbyMood::Happy, 4);
+    }
+
+    pub fn set_scene(&mut self, scene: CoolbyScene, lang: Lang) {
+        self.scene = scene;
+        self.next_auto_scene_at = Instant::now() + Duration::from_secs(60);
+        self.say(scene.remark(lang), CoolbyMood::Happy, 4);
+    }
+
+    /// Updates Pomodoro timer, system monitor, and automatic 6-activity rotation.
+    pub fn tick_companions(&mut self, lang: Lang, animate: bool) {
+        let now = Instant::now();
+        if self.pomodoro.tick(now) {
+            let msg = if self.pomodoro.is_break {
+                self.scene = CoolbyScene::Stand;
+                t(
+                    lang,
+                    "Istirahat selesai! Siap fokus lagi, bos?",
+                    "Break finished! Ready to focus again?",
+                )
+            } else {
+                self.scene = CoolbyScene::Coffee;
+                t(
+                    lang,
+                    "Pomodoro selesai! Saatnya istirahat kopi 5 menit.",
+                    "Pomodoro done! Time for a 5-minute coffee break.",
+                )
+            };
+            self.say(msg, CoolbyMood::Alert, 12);
+            ubuntu::send_desktop_notification("Coolby Pomodoro", msg);
+        }
+        if self.panel_open && self.panel_tab == CoolbyPanelTab::Focus {
+            self.sys_mon.refresh_if_due();
+        }
+        if animate && self.auto_activity && !self.pomodoro.running && now >= self.next_auto_scene_at {
+            let next = AUTO_SCENES[self.auto_scene_cursor % AUTO_SCENES.len()];
+            self.auto_scene_cursor = self.auto_scene_cursor.wrapping_add(1);
+            self.scene = next;
+            self.next_auto_scene_at = now + Duration::from_secs(50);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -116,6 +564,7 @@ impl CoolbyPet {
 
         let now = Instant::now();
         let t_sec = self.t0.elapsed().as_secs_f32();
+        self.tick_companions(lang, animate);
         if animate {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
@@ -246,12 +695,135 @@ impl CoolbyPet {
                     blinking,
                     self.hover_cool,
                     !upcoming_reminders.is_empty(),
+                    self.scene,
+                    self.weather,
                 );
+
+                // Authentic right-click Coolby context menu from rachmatsumo/coolby!
+                resp.clone().context_menu(|ui| {
+                    ui.set_min_width(210.0);
+                    if ui
+                        .button(t(
+                            lang,
+                            "Catatan & Pengingat Cepat",
+                            "Quick Note & Reminder",
+                        ))
+                        .clicked()
+                    {
+                        self.panel_tab = CoolbyPanelTab::Notes;
+                        self.panel_open = true;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button(t(
+                            lang,
+                            "Pomodoro & Monitor Sistem",
+                            "Pomodoro & System Monitor",
+                        ))
+                        .clicked()
+                    {
+                        self.panel_tab = CoolbyPanelTab::Focus;
+                        self.panel_open = true;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button(t(lang, "Main Tic-Tac-Toe", "Play Tic-Tac-Toe"))
+                        .clicked()
+                    {
+                        self.panel_tab = CoolbyPanelTab::Game;
+                        self.panel_open = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.menu_button(t(lang, "Aktivitas Coolby", "Coolby Activities"), |ui| {
+                        let mut auto = self.auto_activity;
+                        if ui
+                            .checkbox(
+                                &mut auto,
+                                t(
+                                    lang,
+                                    "Aktivitas otomatis (berganti sendiri)",
+                                    "Auto-cycle activities",
+                                ),
+                            )
+                            .changed()
+                        {
+                            self.auto_activity = auto;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        for &sc in ALL_SCENES {
+                            let active = self.scene == sc;
+                            let lbl = if active {
+                                format!("● {}", sc.label(lang))
+                            } else {
+                                sc.label(lang).to_string()
+                            };
+                            if ui.button(lbl).clicked() {
+                                self.set_scene(sc, lang);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.menu_button(t(lang, "Cuaca", "Weather"), |ui| {
+                        for w in [CoolbyWeather::Clear, CoolbyWeather::Cloudy, CoolbyWeather::Rain]
+                        {
+                            let active = self.weather == w;
+                            let lbl = if active {
+                                format!("● {}", w.label(lang))
+                            } else {
+                                w.label(lang).to_string()
+                            };
+                            if ui.button(lbl).clicked() {
+                                self.weather = w;
+                                if w == CoolbyWeather::Rain {
+                                    self.say(
+                                        t(
+                                            lang,
+                                            "Hujan turun! Aku buka payung dulu ya.",
+                                            "It's raining! Opening my umbrella.",
+                                        ),
+                                        CoolbyMood::Happy,
+                                        4,
+                                    );
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if ui.button(t(lang, "Ngobrol", "Chat with Coolby")).clicked() {
+                        self.say_random_phrase(lang);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(
+                            RichText::new(t(
+                                lang,
+                                "Lepas Coolby ke Desktop",
+                                "Detach Coolby to Desktop",
+                            ))
+                            .color(LED_MINT),
+                        )
+                        .clicked()
+                    {
+                        event = Some(CoolbyEvent::DetachToDesktop);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button(t(lang, "Sembunyikan Coolby", "Hide Coolby"))
+                        .clicked()
+                    {
+                        self.panel_open = false;
+                        event = Some(CoolbyEvent::HideCoolby);
+                        ui.close_menu();
+                    }
+                });
 
                 resp.on_hover_text(t(
                     lang,
-                    "Coolby — Klik untuk Catatan Cepat, Pengingat, atau Lepas ke Desktop",
-                    "Coolby — Click for Quick Note, Reminder, or Detach to Desktop",
+                    "Coolby — Klik kiri untuk Panel Cepat (Catatan, Pomodoro, Game) • Klik kanan untuk Aktivitas & Cuaca",
+                    "Coolby — Left-click for Quick Panel (Notes, Pomodoro, Game) • Right-click for Activities & Weather",
                 ));
             });
 
@@ -343,7 +915,55 @@ impl CoolbyPet {
             });
         });
 
+        ui.add_space(6.0);
+
+        // 4-tab Coolby Companion bar (Notes + Focus/HUD + Tic-Tac-Toe + Activities)
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (tab, lbl) in [
+                (CoolbyPanelTab::Notes, t(lang, "Catatan", "Notes")),
+                (CoolbyPanelTab::Focus, t(lang, "Fokus", "Focus")),
+                (CoolbyPanelTab::Game, "Game"),
+                (CoolbyPanelTab::Activities, t(lang, "Aksi", "Scene")),
+            ] {
+                let active = self.panel_tab == tab;
+                let btn = egui::Button::new(
+                    RichText::new(lbl).size(11.0).strong().color(if active {
+                        Color32::from_rgb(10, 18, 28)
+                    } else {
+                        pal.text_secondary
+                    }),
+                )
+                .fill(if active { LED_MINT } else { pal.bg_card })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active { LED_MINT } else { pal.border },
+                ))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(Vec2::new(72.0, 24.0));
+                if ui.add(btn).clicked() {
+                    self.panel_tab = tab;
+                }
+            }
+        });
+
         ui.add_space(8.0);
+
+        match self.panel_tab {
+            CoolbyPanelTab::Focus => {
+                self.render_focus_tab(ui, pal, lang);
+                return event;
+            }
+            CoolbyPanelTab::Game => {
+                self.render_game_tab(ui, pal, lang);
+                return event;
+            }
+            CoolbyPanelTab::Activities => {
+                self.render_activities_tab(ui, pal, lang);
+                return event;
+            }
+            CoolbyPanelTab::Notes => {}
+        }
 
         // --- QUICK NOTE ---
         ui.label(
@@ -615,6 +1235,416 @@ impl CoolbyPet {
 
         event
     }
+
+    fn render_focus_tab(&mut self, ui: &mut egui::Ui, pal: &Palette, lang: Lang) {
+        // 1. Pomodoro Focus Timer (matching rachmatsumo/coolby)
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(t(lang, "POMODORO FOKUS", "POMODORO FOCUS"))
+                    .size(10.5)
+                    .strong()
+                    .color(LED_MINT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {}",
+                        t(lang, "Sesi", "Sessions"),
+                        self.pomodoro.completed_focus
+                    ))
+                    .size(10.5)
+                    .color(pal.text_muted),
+                );
+            });
+        });
+        ui.add_space(4.0);
+        Frame::new()
+            .fill(pal.bg_input)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let mins = self.pomodoro.remaining_secs / 60;
+                let secs = self.pomodoro.remaining_secs % 60;
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(format!("{mins:02}:{secs:02}"))
+                            .size(30.0)
+                            .strong()
+                            .color(if self.pomodoro.is_break {
+                                SKY_CYAN
+                            } else {
+                                LED_MINT
+                            }),
+                    );
+                });
+                ui.add_space(4.0);
+                // Vector progress bar
+                let (bar_r, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar_r, CornerRadius::same(3), pal.bg_card);
+                let prog_w = bar_r.width() * self.pomodoro.progress().clamp(0.0, 1.0);
+                if prog_w > 1.0 {
+                    let fill_r =
+                        Rect::from_min_size(bar_r.min, Vec2::new(prog_w, bar_r.height()));
+                    ui.painter().rect_filled(
+                        fill_r,
+                        CornerRadius::same(3),
+                        if self.pomodoro.is_break {
+                            SKY_CYAN
+                        } else {
+                            LED_MINT
+                        },
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let play_lbl = if self.pomodoro.running {
+                        t(lang, "Jeda", "Pause")
+                    } else {
+                        t(lang, "Mulai Fokus", "Start")
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(play_lbl)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Color32::BLACK),
+                            )
+                            .fill(if self.pomodoro.running { AMBER } else { LED_MINT })
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(98.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.pomodoro.running = !self.pomodoro.running;
+                        self.pomodoro.last_tick = Instant::now();
+                        if self.pomodoro.running {
+                            self.scene = if self.pomodoro.is_break {
+                                CoolbyScene::Coffee
+                            } else {
+                                CoolbyScene::Work
+                            };
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(t(lang, "Reset", "Reset"))
+                                    .size(11.5)
+                                    .color(pal.text_secondary),
+                            )
+                            .fill(pal.bg_card)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(58.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.pomodoro.remaining_secs = self.pomodoro.total_secs;
+                        self.pomodoro.running = false;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    for (lbl, mins, is_brk) in [
+                        (t(lang, "Fokus 25m", "Focus 25m"), 25u32, false),
+                        (t(lang, "Istirahat 5m", "Break 5m"), 5, true),
+                        (t(lang, "Panjang 15m", "Long 15m"), 15, true),
+                    ] {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lbl).size(10.5).color(pal.text_secondary),
+                                )
+                                .fill(pal.bg_card)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            self.pomodoro.set_preset(mins, is_brk);
+                        }
+                    }
+                });
+            });
+
+        ui.add_space(10.0);
+
+        // 2. Live System Monitor (CPU / RAM / Disk arc gauges matching rachmatsumo/coolby)
+        ui.label(
+            RichText::new(t(lang, "MONITOR SISTEM (LIVE)", "LIVE SYSTEM MONITOR"))
+                .size(10.5)
+                .strong()
+                .color(SKY_CYAN),
+        );
+        ui.add_space(6.0);
+        Frame::new()
+            .fill(pal.bg_input)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 16.0) / 3.0;
+                    draw_arc_gauge(ui, pal, "CPU", self.sys_mon.cpu_pct, LED_MINT, w);
+                    draw_arc_gauge(ui, pal, "RAM", self.sys_mon.ram_pct, SKY_CYAN, w);
+                    draw_arc_gauge(ui, pal, "DISK", self.sys_mon.disk_pct, AMBER, w);
+                });
+            });
+    }
+
+    fn render_game_tab(&mut self, ui: &mut egui::Ui, pal: &Palette, lang: Lang) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("TIC-TAC-TOE vs COOLBY")
+                    .size(10.5)
+                    .strong()
+                    .color(LED_MINT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(t(lang, "Ulang", "Reset"))
+                                .size(11.0)
+                                .color(pal.text_secondary),
+                        )
+                        .fill(pal.bg_card)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    self.ttt.reset_board();
+                    self.scene = CoolbyScene::Game;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!(
+                "{}: {}   •   {}: {}   •   Coolby: {}",
+                t(lang, "Anda (X)", "You (X)"),
+                self.ttt.player_wins,
+                t(lang, "Seri", "Draw"),
+                self.ttt.draws,
+                self.ttt.coolby_wins
+            ))
+            .size(11.5)
+            .color(pal.text_secondary),
+        );
+        ui.add_space(8.0);
+
+        let cell_sz = 64.0_f32;
+        let mut clicked_cell = None;
+        ui.vertical_centered(|ui| {
+            for row in 0..3 {
+                ui.horizontal(|ui| {
+                    let pad = ((ui.available_width() - (cell_sz * 3.0 + 16.0)) * 0.5).max(0.0);
+                    ui.add_space(pad);
+                    for col in 0..3 {
+                        let idx = row * 3 + col;
+                        let val = self.ttt.board[idx];
+                        let (sym, fg) = match val {
+                            1 => ("X", LED_MINT),
+                            2 => ("O", AMBER),
+                            _ => ("", pal.text_muted),
+                        };
+                        let btn = egui::Button::new(RichText::new(sym).size(24.0).strong().color(fg))
+                            .fill(pal.bg_input)
+                            .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(Vec2::splat(cell_sz));
+                        if ui.add(btn).clicked() && val == 0 && self.ttt.winner.is_none() {
+                            clicked_cell = Some(idx);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
+
+        if let Some(idx) = clicked_cell {
+            self.scene = CoolbyScene::Game;
+            if let Some(w) = self.ttt.play_player_move(idx) {
+                let msg = match w {
+                    1 => t(lang, "Keren! Kamu menang lawan Coolby!", "Awesome! You beat Coolby!"),
+                    2 => t(lang, "Hehe, Coolby menang ronde ini! Bip bop.", "Hehe, Coolby wins this round! Beep boop."),
+                    _ => t(lang, "Seri! Kita seimbang banget.", "It's a draw! Good match."),
+                };
+                self.say(msg, CoolbyMood::Happy, 5);
+            }
+        }
+
+        if let Some(w) = self.ttt.winner {
+            ui.add_space(6.0);
+            let status_txt = match w {
+                1 => t(lang, "Kamu menang!", "You win!"),
+                2 => t(lang, "Coolby menang!", "Coolby wins!"),
+                _ => t(lang, "Permainan seri!", "It's a draw!"),
+            };
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(status_txt)
+                        .size(13.0)
+                        .strong()
+                        .color(if w == 1 { LED_MINT } else { AMBER }),
+                );
+            });
+        }
+    }
+
+    fn render_activities_tab(&mut self, ui: &mut egui::Ui, pal: &Palette, lang: Lang) {
+        ui.label(
+            RichText::new(t(lang, "6 AKTIVITAS OTOMATIS & GAYA", "AUTO ACTIVITIES & SCENES"))
+                .size(10.5)
+                .strong()
+                .color(LED_MINT),
+        );
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut self.auto_activity,
+            RichText::new(t(
+                lang,
+                "Aktivitas otomatis (berganti sendiri setiap ~50 detik)",
+                "Auto-cycle activities every ~50s",
+            ))
+            .size(11.5),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for &sc in ALL_SCENES {
+                let active = self.scene == sc;
+                let btn = egui::Button::new(
+                    RichText::new(sc.label(lang)).size(11.0).color(if active {
+                        Color32::BLACK
+                    } else {
+                        pal.text_secondary
+                    }),
+                )
+                .fill(if active { LED_MINT } else { pal.bg_card })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active { LED_MINT } else { pal.border },
+                ))
+                .corner_radius(CornerRadius::same(8));
+                if ui.add(btn).clicked() {
+                    self.set_scene(sc, lang);
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(t(lang, "EFEK CUACA COOLBY", "COOLBY WEATHER EFFECT"))
+                .size(10.5)
+                .strong()
+                .color(SKY_CYAN),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for w in [CoolbyWeather::Clear, CoolbyWeather::Cloudy, CoolbyWeather::Rain] {
+                let active = self.weather == w;
+                let btn = egui::Button::new(
+                    RichText::new(w.label(lang)).size(11.0).color(if active {
+                        Color32::BLACK
+                    } else {
+                        pal.text_secondary
+                    }),
+                )
+                .fill(if active { SKY_CYAN } else { pal.bg_card })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active { SKY_CYAN } else { pal.border },
+                ))
+                .corner_radius(CornerRadius::same(8));
+                if ui.add(btn).clicked() {
+                    self.weather = w;
+                    if w == CoolbyWeather::Rain {
+                        self.say(
+                            t(
+                                lang,
+                                "Hujan turun! Payung Coolby sudah terbuka.",
+                                "Rain mode on! Coolby's umbrella is up.",
+                            ),
+                            CoolbyMood::Happy,
+                            4,
+                        );
+                    }
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(t(lang, "Ngobrol dengan Coolby", "Say hi to Coolby"))
+                        .size(11.5)
+                        .strong()
+                        .color(pal.text_primary),
+                )
+                .fill(pal.bg_card)
+                .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(ui.available_width(), 28.0)),
+            )
+            .clicked()
+        {
+            self.say_random_phrase(lang);
+        }
+    }
+}
+
+fn draw_arc_gauge(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    label: &str,
+    pct: f32,
+    accent: Color32,
+    width: f32,
+) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width.max(70.0), 74.0), Sense::hover());
+    let center = Pos2::new(r.center().x, r.top() + 31.0);
+    let radius = 23.0_f32;
+    let p = ui.painter();
+
+    // Background circle track
+    p.circle_stroke(center, radius, Stroke::new(5.0_f32, pal.bg_card));
+
+    // Active progress arc starting from 12 o'clock (-PI/2)
+    let frac = (pct / 100.0).clamp(0.0, 1.0);
+    let segs = ((frac * 32.0).ceil() as usize).max(1);
+    if frac > 0.005 {
+        let mut pts = Vec::with_capacity(segs + 1);
+        let start = -std::f32::consts::FRAC_PI_2;
+        let span = std::f32::consts::TAU * frac;
+        for i in 0..=segs {
+            let a = start + span * (i as f32 / segs as f32);
+            pts.push(Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius));
+        }
+        p.add(egui::Shape::line(pts, Stroke::new(5.0_f32, accent)));
+    }
+
+    p.text(
+        center,
+        Align2::CENTER_CENTER,
+        format!("{:.0}%", pct.clamp(0.0, 100.0)),
+        FontId::proportional(11.5),
+        pal.text_primary,
+    );
+    p.text(
+        Pos2::new(center.x, r.bottom() - 8.0),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(10.5),
+        pal.text_muted,
+    );
 }
 
 fn floating_pid_file() -> PathBuf {
@@ -922,6 +1952,7 @@ impl eframe::App for CoolbyDesktopApp {
         upcoming.sort_by(|a, b| a.4.cmp(&b.4));
 
         let t_sec = self.pet.t0.elapsed().as_secs_f32();
+        self.pet.tick_companions(lang, true);
         if t_sec >= self.pet.next_blink {
             self.pet.blink_end = t_sec + 0.14;
             self.pet.next_blink = t_sec + 3.4 + ((t_sec * 17.0).sin().abs() * 2.5);
@@ -1033,6 +2064,8 @@ impl eframe::App for CoolbyDesktopApp {
                             blinking,
                             self.pet.hover_cool,
                             !upcoming.is_empty(),
+                            self.pet.scene,
+                            self.pet.weather,
                         );
                     });
                 });
@@ -1129,5 +2162,35 @@ mod tests {
             floating_exit_action(true, true, false),
             FloatingExitAction::None
         );
+    }
+
+    #[test]
+    fn tictactoe_ai_blocks_player_and_detects_winners() {
+        // Player threatens row 0 (0 and 1); AI must block at index 2!
+        let board = [1, 1, 0, 0, 2, 0, 0, 0, 0];
+        assert_eq!(TicTacToeState::best_ai_move(&board), Some(2));
+
+        // AI has winning move on row 1 (3 and 4); AI must take 5!
+        let board2 = [1, 0, 1, 2, 2, 0, 0, 0, 0];
+        assert_eq!(TicTacToeState::best_ai_move(&board2), Some(5));
+
+        let mut game = TicTacToeState::default();
+        assert_eq!(game.play_player_move(4), None);
+        assert_eq!(game.board[4], 1);
+        assert!(game.board.iter().any(|&v| v == 2));
+    }
+
+    #[test]
+    fn pomodoro_counts_down_and_increments_sessions() {
+        let mut p = PomodoroState::default();
+        p.set_preset(1, false);
+        p.running = true;
+        let start = p.last_tick;
+        assert!(!p.tick(start + Duration::from_secs(20)));
+        assert_eq!(p.remaining_secs, 40);
+        assert!(p.tick(start + Duration::from_secs(65)));
+        assert_eq!(p.remaining_secs, 0);
+        assert!(!p.running);
+        assert_eq!(p.completed_focus, 1);
     }
 }

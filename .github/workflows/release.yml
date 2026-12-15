@@ -145,6 +145,7 @@ jobs:
           EOF
 
           mkdir -p target/dmg-src
+          codesign --force --deep --sign - "${APP_DIR}"
           cp -R "${APP_DIR}" target/dmg-src/
           ln -s /Applications target/dmg-src/Applications
           hdiutil create -volname "My Only Notes" \
