@@ -253,6 +253,8 @@ struct CatatanApp {
     selected_book: Option<String>,
     selected_section: Option<String>,
     selected_page: Option<String>,
+    /// Ordered list of open note tabs (`page_id`s) for quick switching across books & sections.
+    open_tabs: Vec<String>,
 
     /// Unlocked passwords kept only in memory for this session (`page_id -> password`).
     unlocked_pws: HashMap<String, String>,
@@ -354,13 +356,22 @@ impl CatatanApp {
             .first()
             .and_then(|b| b.sections.iter().find(|s| !s.is_divider))
             .map(|s| s.id.clone());
-        let selected_page = store
-            .books
-            .first()
-            .and_then(|b| b.sections.iter().find(|s| !s.is_divider))
-            .and_then(|s| s.pages.first())
-            .map(|p| p.id.clone());
+        // Leave the editor blank on normal startup until the user picks a note
+        // (same as switching books/sections). Keep the sample note open only in
+        // read-only screenshot demo mode so visual checks show the full editor.
+        let selected_page = if read_only_demo {
+            store
+                .books
+                .first()
+                .and_then(|b| b.sections.iter().find(|s| !s.is_divider))
+                .and_then(|s| s.pages.first())
+                .map(|p| p.id.clone())
+        } else {
+            None
+        };
         let saved_label = t(store.lang, "Tersimpan", "Saved").to_string();
+
+        let open_tabs: Vec<String> = selected_page.iter().cloned().collect();
 
         Self {
             store,
@@ -369,6 +380,7 @@ impl CatatanApp {
             selected_book,
             selected_section,
             selected_page,
+            open_tabs,
             unlocked_pws: HashMap::new(),
             unlock_input: String::new(),
             unlock_show_pw: false,
@@ -523,18 +535,15 @@ impl CatatanApp {
             self.select_section(sid);
         } else {
             self.selected_section = None;
-            self.selected_page = None;
+            self.select_page(None);
         }
     }
 
     fn select_section(&mut self, section_id: String) {
-        self.selected_section = Some(section_id.clone());
-        let first_page = self
-            .current_book()
-            .and_then(|b| b.sections.iter().find(|s| s.id == section_id))
-            .and_then(|s| s.pages.iter().find(|p| !p.archived))
-            .map(|p| p.id.clone());
-        self.select_page(first_page);
+        self.selected_section = Some(section_id);
+        // Do not auto-open the first note when browsing books/sections — keep
+        // the editor blank until the user explicitly opens a note or tab.
+        self.select_page(None);
     }
 
     fn select_page(&mut self, page_id: Option<String>) {
@@ -544,6 +553,9 @@ impl CatatanApp {
                     self.dirty = true;
                 }
             }
+        }
+        if let Some(ref pid) = page_id {
+            tab_ensure_open(&mut self.open_tabs, pid);
         }
         self.selected_page = page_id;
         self.unlock_input.clear();
@@ -556,6 +568,63 @@ impl CatatanApp {
         self.focus_meta_value_idx = None;
         self.editor_cursor = None;
         self.pending_cursor_pos = None;
+    }
+
+    /// Finds the `(book_id, section_id)` owning a non-archived page by ID.
+    fn locate_page(&self, page_id: &str) -> Option<(String, String)> {
+        for book in &self.store.books {
+            for sec in &book.sections {
+                if sec.is_divider {
+                    continue;
+                }
+                if sec.pages.iter().any(|p| p.id == page_id && !p.archived) {
+                    return Some((book.id.clone(), sec.id.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Activates an open note tab, syncing the sidebar Book & Section automatically.
+    fn open_page_tab(&mut self, page_id: String) {
+        if let Some((bid, sid)) = self.locate_page(&page_id) {
+            self.selected_book = Some(bid);
+            self.selected_section = Some(sid);
+            self.select_page(Some(page_id));
+            self.scroll_to_selected_page = true;
+        }
+    }
+
+    /// Closes a tab by `page_id` and activates a neighbor tab if it was the active one.
+    fn close_tab_by_id(&mut self, page_id: &str) {
+        if let Some(next_opt) =
+            tab_close(&mut self.open_tabs, self.selected_page.as_deref(), page_id)
+        {
+            match next_opt {
+                Some(next_pid) => self.open_page_tab(next_pid),
+                None => self.select_page(None),
+            }
+        }
+    }
+
+    /// Removes tabs whose notes were deleted or archived.
+    fn prune_stale_tabs(&mut self) {
+        let valid_ids: HashSet<String> = self
+            .store
+            .books
+            .iter()
+            .flat_map(|b| b.sections.iter())
+            .filter(|s| !s.is_divider)
+            .flat_map(|s| s.pages.iter())
+            .filter(|p| !p.archived)
+            .map(|p| p.id.clone())
+            .collect();
+        self.open_tabs.retain(|pid| valid_ids.contains(pid));
+        if let Some(ref pid) = self.selected_page {
+            if valid_ids.contains(pid) {
+                tab_ensure_open(&mut self.open_tabs, pid);
+            }
+        }
     }
 
     fn perform_undo(&mut self) -> bool {
@@ -1318,6 +1387,41 @@ impl CatatanApp {
                 return;
             }
         }
+        // Tab navigation shortcuts: Ctrl+W (close tab), Ctrl+T (new note tab),
+        // Ctrl+Tab / Ctrl+PageDown (next tab), Ctrl+Shift+Tab / Ctrl+PageUp (prev tab).
+        let (close_tab, new_tab, prev_tab, next_tab) = ctx.input_mut(|i| {
+            let prev = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Tab)
+                || i.consume_key(Modifiers::COMMAND, Key::PageUp);
+            let next = !prev
+                && (i.consume_key(Modifiers::COMMAND, Key::Tab)
+                    || i.consume_key(Modifiers::COMMAND, Key::PageDown));
+            let close = i.consume_key(Modifiers::COMMAND, Key::W);
+            let new_t = i.consume_key(Modifiers::COMMAND, Key::T);
+            (close, new_t, prev, next)
+        });
+        if close_tab {
+            if let Some(pid) = self.selected_page.clone() {
+                self.close_tab_by_id(&pid);
+            }
+            return;
+        }
+        if new_tab {
+            self.add_new_page();
+            return;
+        }
+        if prev_tab {
+            if let Some(pid) = tab_cycle(&self.open_tabs, self.selected_page.as_deref(), -1) {
+                self.open_page_tab(pid);
+            }
+            return;
+        }
+        if next_tab {
+            if let Some(pid) = tab_cycle(&self.open_tabs, self.selected_page.as_deref(), 1) {
+                self.open_page_tab(pid);
+            }
+            return;
+        }
+
         let (new_page, dup_page, save, search, lock, theme_toggle) = ctx.input(|i| {
             (
                 i.key_pressed(Key::N) && i.modifiers.command,
@@ -4082,6 +4186,58 @@ impl CatatanApp {
 
     fn render_editor_pane(&mut self, ctx: &egui::Context, pal: &Palette) {
         let lang = self.store.lang;
+        self.prune_stale_tabs();
+
+        // Snapshot open tabs so each tab renders its live title, book/section tooltip,
+        // lock badge, and accent color without holding borrows on `self.store`.
+        struct TabItem {
+            page_id: String,
+            title: String,
+            location: String,
+            accent: Color32,
+            locked: bool,
+            unlocked: bool,
+        }
+        let tab_items: Vec<TabItem> = self
+            .open_tabs
+            .iter()
+            .filter_map(|tab_pid| {
+                for b in &self.store.books {
+                    for s in &b.sections {
+                        if s.is_divider {
+                            continue;
+                        }
+                        if let Some(p) = s.pages.iter().find(|p| p.id == *tab_pid && !p.archived) {
+                            let title = if p.title.trim().is_empty() {
+                                t(lang, "Tanpa judul", "Untitled").to_string()
+                            } else {
+                                p.title.clone()
+                            };
+                            let accent = p
+                                .color
+                                .as_deref()
+                                .map(parse_hex)
+                                .unwrap_or_else(|| parse_hex(&s.color));
+                            return Some(TabItem {
+                                page_id: p.id.clone(),
+                                title,
+                                location: format!("{} › {}", b.name, s.name),
+                                accent,
+                                locked: p.locked,
+                                unlocked: self.unlocked_pws.contains_key(&p.id),
+                            });
+                        }
+                    }
+                }
+                None
+            })
+            .collect();
+        let mut tab_activate: Option<String> = None;
+        let mut tab_close_one: Option<String> = None;
+        let mut tab_close_others_keep: Option<String> = None;
+        let mut tab_close_right_of: Option<String> = None;
+        let mut tab_close_all_flag = false;
+
         let breadcrumb = match (self.current_book(), self.current_section()) {
             (Some(b), Some(s)) => {
                 let sec_path = if let Some(pid) = &s.parent_id {
@@ -4197,6 +4353,430 @@ impl CatatanApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(pal.bg_canvas).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
+                let saved_item_spacing_y = ui.spacing().item_spacing.y;
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                // Sleek full-width Note Tabs bar flush on the editor baseline, with instant
+                // tab switching, "+" new tab, and "Close all" control.
+                if !tab_items.is_empty() {
+                    const TAB_H: f32 = 30.0;
+                    let active_pid_opt = self.selected_page.clone();
+                    let tab_count = tab_items.len();
+                    let full_bar_w = ui.available_width();
+                    let mut active_tab_span: Option<(f32, f32)> = None;
+
+                    let tab_bar_resp = Frame::new()
+                        .fill(pal.bg_sidebar)
+                        .inner_margin(Margin {
+                            left: 12,
+                            right: 12,
+                            top: 6,
+                            bottom: 0,
+                        })
+                        .stroke(Stroke::NONE)
+                        .show(ui, |ui| {
+                            ui.set_width((full_bar_w - 24.0).max(120.0));
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                            ui.spacing_mut().interact_size.y = TAB_H;
+                            let row_w = ui.available_width();
+                            // Reserve clean space on the right for the "Close all" button.
+                            let close_all_lbl = t(lang, "Tutup semua", "Close all");
+                            let close_all_reserve = 94.0_f32;
+                            let scroll_max_w = (row_w - close_all_reserve - 34.0).max(120.0);
+
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(row_w, TAB_H),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                    ScrollArea::horizontal()
+                                        .id_salt("note_tabs_scroll")
+                                        .max_width(scroll_max_w)
+                                        .max_height(TAB_H)
+                                        .min_scrolled_height(TAB_H)
+                                        .auto_shrink([true, true])
+                                        .scroll_bar_visibility(
+                                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                        )
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                                for (idx, tab) in tab_items.iter().enumerate() {
+                                                    let is_active = active_pid_opt.as_deref()
+                                                        == Some(tab.page_id.as_str());
+                                                    let disp_title = truncate_chars(&tab.title, 22);
+                                                    let text_galley = ui.painter().layout_no_wrap(
+                                                        disp_title.clone(),
+                                                        FontId::proportional(12.0),
+                                                        if is_active {
+                                                            pal.text_primary
+                                                        } else {
+                                                            pal.text_secondary
+                                                        },
+                                                    );
+                                                    let lock_extra = if tab.locked { 16.0 } else { 0.0 };
+                                                    let tab_w = (text_galley.size().x
+                                                        + 50.0
+                                                        + lock_extra)
+                                                        .clamp(92.0, 210.0);
+                                                    let (tab_rect, tab_resp) = ui
+                                                        .allocate_exact_size(
+                                                            Vec2::new(tab_w, TAB_H),
+                                                            Sense::click(),
+                                                        );
+
+                                                    if is_active {
+                                                        active_tab_span = Some((
+                                                            tab_rect.left(),
+                                                            tab_rect.right(),
+                                                        ));
+                                                    }
+
+                                                    // Dedicated close button rect on the right side of the tab
+                                                    let close_rect = Rect::from_center_size(
+                                                        Pos2::new(
+                                                            tab_rect.right() - 14.0,
+                                                            tab_rect.center().y,
+                                                        ),
+                                                        Vec2::splat(16.0),
+                                                    );
+                                                    let pointer_pos =
+                                                        ui.input(|i| i.pointer.hover_pos());
+                                                    let close_hovered = pointer_pos
+                                                        .map(|p| close_rect.contains(p))
+                                                        .unwrap_or(false);
+                                                    let tab_hovered = tab_resp.hovered();
+
+                                                    let corner = CornerRadius {
+                                                        nw: 8,
+                                                        ne: 8,
+                                                        sw: 0,
+                                                        se: 0,
+                                                    };
+                                                    let fill = if is_active {
+                                                        pal.bg_canvas
+                                                    } else if tab_hovered {
+                                                        pal.bg_card_hover
+                                                    } else {
+                                                        Color32::TRANSPARENT
+                                                    };
+                                                    if fill != Color32::TRANSPARENT {
+                                                        ui.painter()
+                                                            .rect_filled(tab_rect, corner, fill);
+                                                    }
+                                                    if is_active {
+                                                        ui.painter().rect_stroke(
+                                                            tab_rect,
+                                                            corner,
+                                                            Stroke::new(1.0_f32, pal.border_strong),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                        // Seamless canvas bridge along the bottom of the active tab
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                Pos2::new(
+                                                                    tab_rect.left() + 1.0,
+                                                                    tab_rect.bottom() - 0.5,
+                                                                ),
+                                                                Pos2::new(
+                                                                    tab_rect.right() - 1.0,
+                                                                    tab_rect.bottom() - 0.5,
+                                                                ),
+                                                            ],
+                                                            Stroke::new(2.0_f32, pal.bg_canvas),
+                                                        );
+                                                        // Crisp top accent bar on active tab
+                                                        let top_bar = Rect::from_min_max(
+                                                            Pos2::new(
+                                                                tab_rect.left() + 6.0,
+                                                                tab_rect.top(),
+                                                            ),
+                                                            Pos2::new(
+                                                                tab_rect.right() - 6.0,
+                                                                tab_rect.top() + 2.5,
+                                                            ),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            top_bar,
+                                                            CornerRadius::same(2),
+                                                            tab.accent,
+                                                        );
+                                                    }
+
+                                                    // Left color indicator dot
+                                                    let mid_y = tab_rect.center().y;
+                                                    let mut x_cur = tab_rect.left() + 10.0;
+                                                    ui.painter().circle_filled(
+                                                        Pos2::new(x_cur + 3.0, mid_y),
+                                                        3.2,
+                                                        tab.accent,
+                                                    );
+                                                    x_cur += 11.0;
+
+                                                    // Optional lock icon
+                                                    if tab.locked {
+                                                        let lr = Rect::from_center_size(
+                                                            Pos2::new(x_cur + 5.5, mid_y),
+                                                            Vec2::splat(11.0),
+                                                        );
+                                                        draw_lock_icon(
+                                                            ui.painter(),
+                                                            lr,
+                                                            if tab.unlocked {
+                                                                pal.emerald
+                                                            } else {
+                                                                pal.text_muted
+                                                            },
+                                                            !tab.unlocked,
+                                                        );
+                                                        x_cur += 15.0;
+                                                    }
+
+                                                    // Tab title vertically centered on exact tab midline
+                                                    let text_pos = Pos2::new(
+                                                        x_cur,
+                                                        mid_y - text_galley.size().y * 0.5,
+                                                    );
+                                                    ui.painter().galley(
+                                                        text_pos,
+                                                        text_galley,
+                                                        if is_active {
+                                                            pal.text_primary
+                                                        } else {
+                                                            pal.text_secondary
+                                                        },
+                                                    );
+
+                                                    // Close "×" glyph
+                                                    if is_active || tab_hovered || close_hovered {
+                                                        if close_hovered {
+                                                            ui.painter().rect_filled(
+                                                                close_rect,
+                                                                CornerRadius::same(5),
+                                                                pal.danger_soft,
+                                                            );
+                                                        }
+                                                        let x_col = if close_hovered {
+                                                            pal.danger
+                                                        } else {
+                                                            pal.text_muted
+                                                        };
+                                                        ui.painter().text(
+                                                            close_rect.center(),
+                                                            Align2::CENTER_CENTER,
+                                                            "×",
+                                                            FontId::proportional(13.0),
+                                                            x_col,
+                                                        );
+                                                    }
+
+                                                    // Click & middle-click handling
+                                                    if tab_resp.middle_clicked() {
+                                                        tab_close_one = Some(tab.page_id.clone());
+                                                    } else if tab_resp.clicked() {
+                                                        let clicked_close = tab_resp
+                                                            .interact_pointer_pos()
+                                                            .map(|p| close_rect.contains(p))
+                                                            .unwrap_or(false);
+                                                        if clicked_close {
+                                                            tab_close_one =
+                                                                Some(tab.page_id.clone());
+                                                        } else if !is_active {
+                                                            tab_activate =
+                                                                Some(tab.page_id.clone());
+                                                        }
+                                                    }
+
+                                                    let tip =
+                                                        format!("{}\n{}", tab.title, tab.location);
+                                                    tab_resp.clone().on_hover_text(tip);
+
+                                                    // Right-click tab context menu
+                                                    let pid_menu = tab.page_id.clone();
+                                                    tab_resp.context_menu(|ui| {
+                                                        if ui
+                                                            .button(t(
+                                                                lang,
+                                                                "Tutup tab (Ctrl+W)",
+                                                                "Close tab (Ctrl+W)",
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            tab_close_one = Some(pid_menu.clone());
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui
+                                                            .add_enabled(
+                                                                tab_count > 1,
+                                                                egui::Button::new(t(
+                                                                    lang,
+                                                                    "Tutup tab lain",
+                                                                    "Close other tabs",
+                                                                )),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            tab_close_others_keep =
+                                                                Some(pid_menu.clone());
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui
+                                                            .add_enabled(
+                                                                idx + 1 < tab_count,
+                                                                egui::Button::new(t(
+                                                                    lang,
+                                                                    "Tutup tab di kanan",
+                                                                    "Close tabs to the right",
+                                                                )),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            tab_close_right_of =
+                                                                Some(pid_menu.clone());
+                                                            ui.close_menu();
+                                                        }
+                                                        ui.separator();
+                                                        if ui
+                                                            .button(t(
+                                                                lang,
+                                                                "Tutup semua tab",
+                                                                "Close all tabs",
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            tab_close_all_flag = true;
+                                                            ui.close_menu();
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                        });
+
+                                    // Compact "+" button vertically centered on exact tab midline
+                                    let (plus_r, plus_resp) = ui.allocate_exact_size(
+                                        Vec2::new(26.0, TAB_H),
+                                        Sense::click(),
+                                    );
+                                    let plus_box =
+                                        Rect::from_center_size(plus_r.center(), Vec2::splat(22.0));
+                                    if plus_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            plus_box,
+                                            CornerRadius::same(6),
+                                            pal.bg_card_hover,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        plus_r.center(),
+                                        Align2::CENTER_CENTER,
+                                        "+",
+                                        FontId::proportional(15.0),
+                                        if plus_resp.hovered() {
+                                            pal.text_primary
+                                        } else {
+                                            pal.text_secondary
+                                        },
+                                    );
+                                    if plus_resp
+                                        .on_hover_text(t(
+                                            lang,
+                                            "Buka tab catatan baru (Ctrl+T)",
+                                            "New note tab (Ctrl+T)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        trigger_new_page = true;
+                                    }
+
+                                    // Right-aligned "Close all" pill vertically centered inside the full
+                                    // 36px tab strip (equal top & bottom breathing room, never glued
+                                    // to the baseline).
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let label_txt = format!("× {close_all_lbl}");
+                                        let galley = ui.painter().layout_no_wrap(
+                                            label_txt,
+                                            FontId::proportional(11.0),
+                                            pal.text_muted,
+                                        );
+                                        let pill_w = (galley.size().x + 18.0).max(74.0);
+                                        let pill_h = 22.0_f32;
+                                        let (slot_r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(pill_w, TAB_H),
+                                            Sense::click(),
+                                        );
+                                        // Full tab bar spans `(slot_r.top() - 6.0) .. slot_r.bottom()`,
+                                        // whose exact vertical center is `slot_r.center().y - 3.0`.
+                                        let pill_center =
+                                            Pos2::new(slot_r.center().x, slot_r.center().y - 3.0);
+                                        let pill_r = Rect::from_center_size(
+                                            pill_center,
+                                            Vec2::new(pill_w, pill_h),
+                                        );
+                                        let hovered = resp.hovered();
+                                        let (fill, stroke_col, txt_col) = if hovered {
+                                            (pal.danger_soft, pal.danger.linear_multiply(0.5), pal.danger)
+                                        } else {
+                                            (Color32::TRANSPARENT, pal.border, pal.text_muted)
+                                        };
+                                        if fill != Color32::TRANSPARENT {
+                                            ui.painter().rect_filled(
+                                                pill_r,
+                                                CornerRadius::same(7),
+                                                fill,
+                                            );
+                                        }
+                                        ui.painter().rect_stroke(
+                                            pill_r,
+                                            CornerRadius::same(7),
+                                            Stroke::new(1.0_f32, stroke_col),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let txt_pos = Pos2::new(
+                                            pill_r.center().x - galley.size().x * 0.5,
+                                            pill_r.center().y - galley.size().y * 0.5,
+                                        );
+                                        ui.painter().galley(txt_pos, galley, txt_col);
+                                        if resp
+                                            .on_hover_text(t(
+                                                lang,
+                                                "Tutup semua tab yang terbuka",
+                                                "Close all open tabs",
+                                            ))
+                                            .clicked()
+                                        {
+                                            tab_close_all_flag = true;
+                                        }
+                                    });
+                                },
+                            );
+                        });
+
+                    // Draw a single crisp 1px baseline along the exact bottom of the tab bar,
+                    // skipping the active tab's span so the active tab merges flush into the canvas.
+                    let bar_r = tab_bar_resp.response.rect;
+                    let base_y = bar_r.bottom() - 0.5;
+                    if let Some((ax0, ax1)) = active_tab_span {
+                        if ax0 > bar_r.left() {
+                            ui.painter().line_segment(
+                                [Pos2::new(bar_r.left(), base_y), Pos2::new(ax0 + 1.0, base_y)],
+                                Stroke::new(1.0_f32, pal.border),
+                            );
+                        }
+                        if ax1 < bar_r.right() {
+                            ui.painter().line_segment(
+                                [Pos2::new(ax1 - 1.0, base_y), Pos2::new(bar_r.right(), base_y)],
+                                Stroke::new(1.0_f32, pal.border),
+                            );
+                        }
+                    } else {
+                        ui.painter().line_segment(
+                            [Pos2::new(bar_r.left(), base_y), Pos2::new(bar_r.right(), base_y)],
+                            Stroke::new(1.0_f32, pal.border),
+                        );
+                    }
+                }
+
                 let Some((
                     pid,
                     _,
@@ -4210,6 +4790,7 @@ impl CatatanApp {
                     note_color_hex,
                 )) = page_meta
                 else {
+                    ui.spacing_mut().item_spacing.y = saved_item_spacing_y;
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
                             ui.add_space(160.0);
@@ -4242,23 +4823,11 @@ impl CatatanApp {
                     return;
                 };
 
-                // Optional vibrant 3px top accent stripe if the active note has a custom color!
-                if let Some(hex) = &note_color_hex {
-                    let stripe_col = parse_hex(hex);
-                    let (stripe_r, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 3.5),
-                        Sense::hover(),
-                    );
-                    ui.painter()
-                        .rect_filled(stripe_r, CornerRadius::ZERO, stripe_col);
-                }
-
-                // Top editor sub-bar — fixed 32px height with Align::Center so EVERY element
-                // sits symmetrically on the exact same vertical midline!
-                Frame::new()
+                // Top editor sub-bar — sits flush beneath the active tab with a single bottom border.
+                let subbar_resp = Frame::new()
                     .fill(pal.bg_canvas)
                     .inner_margin(Margin::symmetric(24, 8))
-                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .stroke(Stroke::NONE)
                     .show(ui, |ui| {
                         let bar_w = ui.available_width();
                         ui.allocate_ui_with_layout(
@@ -4358,6 +4927,15 @@ impl CatatanApp {
                             },
                         );
                     });
+                let sr = subbar_resp.response.rect;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(sr.left(), sr.bottom() - 0.5),
+                        Pos2::new(sr.right(), sr.bottom() - 0.5),
+                    ],
+                    Stroke::new(1.0_f32, pal.border),
+                );
+                ui.spacing_mut().item_spacing.y = saved_item_spacing_y;
 
                 // Active In-Page Find / Jump Bar (shown when opening a note from Deep Search)
                 if !self.active_find_query.trim().is_empty() && (!locked || unlocked) {
@@ -6273,6 +6851,31 @@ impl CatatanApp {
                 generated_prompt_name: String::new(),
                 error: None,
             });
+        }
+        if let Some(pid) = tab_activate {
+            self.open_page_tab(pid);
+        }
+        if let Some(pid) = tab_close_one {
+            self.close_tab_by_id(&pid);
+        }
+        if let Some(keep_pid) = tab_close_others_keep {
+            tab_close_others(&mut self.open_tabs, &keep_pid);
+            if self.selected_page.as_deref() != Some(keep_pid.as_str()) {
+                self.open_page_tab(keep_pid);
+            }
+        }
+        if let Some(pivot_pid) = tab_close_right_of {
+            if let Some(next_pid) = tab_close_to_right(
+                &mut self.open_tabs,
+                &pivot_pid,
+                self.selected_page.as_deref(),
+            ) {
+                self.open_page_tab(next_pid);
+            }
+        }
+        if tab_close_all_flag {
+            tab_close_all(&mut self.open_tabs);
+            self.select_page(None);
         }
     }
 
@@ -11020,4 +11623,116 @@ mod tests {
         assert_eq!(word_bounds_at(s, 7), (5, 10)); // "dunia"
         assert_eq!(&s[5..10], "dunia");
     }
+
+    #[test]
+    fn note_tabs_open_close_and_cycle_predictably() {
+        let mut tabs = Vec::new();
+        tab_ensure_open(&mut tabs, "p1");
+        tab_ensure_open(&mut tabs, "p2");
+        tab_ensure_open(&mut tabs, "p3");
+        tab_ensure_open(&mut tabs, "p2"); // no duplicate, keeps order
+        assert_eq!(tabs, vec!["p1", "p2", "p3"]);
+
+        // Cycling forward and backward wraps around
+        assert_eq!(tab_cycle(&tabs, Some("p2"), 1), Some("p3".into()));
+        assert_eq!(tab_cycle(&tabs, Some("p3"), 1), Some("p1".into()));
+        assert_eq!(tab_cycle(&tabs, Some("p1"), -1), Some("p3".into()));
+
+        // Closing an inactive tab leaves the active tab untouched
+        assert_eq!(tab_close(&mut tabs, Some("p2"), "p1"), None);
+        assert_eq!(tabs, vec!["p2", "p3"]);
+
+        // Closing the active tab picks its neighbor
+        assert_eq!(
+            tab_close(&mut tabs, Some("p2"), "p2"),
+            Some(Some("p3".into()))
+        );
+        assert_eq!(tabs, vec!["p3"]);
+
+        // Closing the final tab clears active selection
+        assert_eq!(tab_close(&mut tabs, Some("p3"), "p3"), Some(None));
+        assert!(tabs.is_empty());
+
+        // Close-to-right & close-others helpers
+        let mut tabs2 = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+        assert_eq!(
+            tab_close_to_right(&mut tabs2, "b", Some("d")),
+            Some("b".into())
+        );
+        assert_eq!(tabs2, vec!["a", "b"]);
+        tab_close_others(&mut tabs2, "b");
+        assert_eq!(tabs2, vec!["b"]);
+        tab_close_all(&mut tabs2);
+        assert!(tabs2.is_empty());
+    }
+}
+
+/// Closes every open tab.
+fn tab_close_all(tabs: &mut Vec<String>) {
+    tabs.clear();
+}
+
+/// Ensures `page_id` is present in the open tabs list without creating duplicates.
+fn tab_ensure_open(tabs: &mut Vec<String>, page_id: &str) {
+    if !tabs.iter().any(|id| id == page_id) {
+        tabs.push(page_id.to_string());
+    }
+}
+
+/// Closes `target_id` from `tabs`. Returns `Some(next_active)` if `target_id` was the active tab
+/// (so the caller should switch to `next_active`), or `None` if active selection does not change.
+fn tab_close(
+    tabs: &mut Vec<String>,
+    active: Option<&str>,
+    target_id: &str,
+) -> Option<Option<String>> {
+    let idx = tabs.iter().position(|id| id == target_id)?;
+    tabs.remove(idx);
+    if active == Some(target_id) {
+        let next = if idx < tabs.len() {
+            Some(tabs[idx].clone())
+        } else if !tabs.is_empty() {
+            Some(tabs[idx - 1].clone())
+        } else {
+            None
+        };
+        Some(next)
+    } else {
+        None
+    }
+}
+
+/// Closes every open tab except `keep_id`.
+fn tab_close_others(tabs: &mut Vec<String>, keep_id: &str) {
+    tabs.retain(|id| id == keep_id);
+}
+
+/// Closes all tabs to the right of `pivot_id`. Returns `Some(pivot_id)` if the active tab was
+/// among the closed tabs and needs to fall back to `pivot_id`.
+fn tab_close_to_right(
+    tabs: &mut Vec<String>,
+    pivot_id: &str,
+    active: Option<&str>,
+) -> Option<String> {
+    let idx = tabs.iter().position(|id| id == pivot_id)?;
+    tabs.truncate(idx + 1);
+    if let Some(act) = active {
+        if !tabs.iter().any(|id| id == act) {
+            return Some(pivot_id.to_string());
+        }
+    }
+    None
+}
+
+/// Steps through open tabs by `delta` (`+1` next, `-1` previous) with wrap-around.
+fn tab_cycle(tabs: &[String], active: Option<&str>, delta: isize) -> Option<String> {
+    let len = tabs.len();
+    if len < 2 {
+        return None;
+    }
+    let cur = active
+        .and_then(|a| tabs.iter().position(|id| id == a))
+        .unwrap_or(0) as isize;
+    let next = (cur + delta).rem_euclid(len as isize) as usize;
+    Some(tabs[next].clone())
 }
