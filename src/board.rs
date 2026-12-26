@@ -493,38 +493,36 @@ pub fn render_board_workspace(
                                 .strong()
                                 .color(pal.text_primary),
                         );
-                        ui.add_space(6.0);
-                        let pct = if total_cnt > 0 {
-                            (done_cnt * 100) / total_cnt
-                        } else {
-                            0
-                        };
-                        let (prog_bg, prog_fg, prog_border) = if pal.dark {
-                            (
-                                Color32::from_rgb(28, 46, 70),
-                                Color32::from_rgb(147, 197, 253),
-                                Color32::from_rgb(52, 92, 142),
-                            )
-                        } else {
-                            (
-                                Color32::from_rgb(224, 238, 255),
-                                Color32::from_rgb(24, 86, 186),
-                                Color32::from_rgb(176, 208, 250),
-                            )
-                        };
-                        Frame::new()
-                            .fill(prog_bg)
-                            .stroke(Stroke::new(1.0_f32, prog_border))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(9, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("{done_cnt}/{total_cnt} ({pct}%)"))
-                                        .size(11.5)
-                                        .strong()
-                                        .color(prog_fg),
-                                );
-                            });
+                        if total_cnt > 0 {
+                            ui.add_space(6.0);
+                            let pct = (done_cnt * 100) / total_cnt;
+                            let (prog_bg, prog_fg, prog_border) = if pal.dark {
+                                (
+                                    Color32::from_rgb(28, 46, 70),
+                                    Color32::from_rgb(147, 197, 253),
+                                    Color32::from_rgb(52, 92, 142),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgb(224, 238, 255),
+                                    Color32::from_rgb(24, 86, 186),
+                                    Color32::from_rgb(176, 208, 250),
+                                )
+                            };
+                            Frame::new()
+                                .fill(prog_bg)
+                                .stroke(Stroke::new(1.0_f32, prog_border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(9, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{done_cnt}/{total_cnt} ({pct}%)"))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(prog_fg),
+                                    );
+                                });
+                        }
                     });
                     ui.label(
                         RichText::new(t(
@@ -532,8 +530,8 @@ pub fn render_board_workspace(
                             "Kelola catatan & ceklis menjadi tugas terstruktur, lalu sinkronkan ke Timeline / Gantt.",
                             "Organize notes & checklists into actionable tasks and sync with Timeline / Gantt.",
                         ))
-                        .size(11.5)
-                        .color(pal.text_muted),
+                        .size(11.8)
+                        .color(pal.text_secondary),
                     );
                 });
 
@@ -820,6 +818,30 @@ pub fn render_board_workspace(
                 state.editing_task_id = None;
             }
 
+            // Single concise onboarding banner when the entire board is empty (replaces 4 repetitive empty boxes)
+            if total_cnt == 0 && state.adding_in_col.is_none() {
+                Frame::new()
+                    .fill(pal.accent_soft)
+                    .stroke(Stroke::new(1.0_f32, pal.accent.linear_multiply(0.55)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(t(
+                                    lang,
+                                    "Board masih kosong — klik '+ Tambah Task' di kanan atas, '+' di kolom mana saja, atau buka catatan lalu klik '+ Board' untuk mengubah catatan/ceklis menjadi tugas.",
+                                    "Your board is empty — click '+ Add Task' above, '+' on any column, or open a note and click '+ Board' to turn notes & checklists into tasks.",
+                                ))
+                                .size(11.8)
+                                .color(pal.text_primary),
+                            );
+                        });
+                    });
+                ui.add_space(10.0);
+            }
+
             // --- 4-COLUMN KANBAN GRID ---
             let avail_w = ui.available_width();
             let avail_h = ui.available_height().max(260.0);
@@ -939,7 +961,7 @@ pub fn render_board_workspace(
                                 ui.add_space(10.0);
 
                                 // Scrollable cards list
-                                let cards_max_h = (avail_h - 108.0).max(140.0);
+                                let cards_max_h = (avail_h - 74.0).max(140.0);
                                 let card_inner_w = (col_inner_w - 28.0).max(120.0);
                                 ScrollArea::vertical()
                                     .id_salt(format!("board_col_{:?}", col))
@@ -948,26 +970,22 @@ pub fn render_board_workspace(
                                     .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.y = 9.0;
 
-                                        if col_tasks.is_empty() && state.adding_in_col != Some(col) {
-                                            Frame::new()
-                                                .fill(cv.empty_bg)
-                                                .stroke(Stroke::new(1.0_f32, cv.col_border))
-                                                .corner_radius(CornerRadius::same(10))
-                                                .inner_margin(Margin::symmetric(12, 22))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(card_inner_w);
-                                                    ui.vertical_centered(|ui| {
-                                                        ui.label(
-                                                            RichText::new(t(
-                                                                lang,
-                                                                "Belum ada tugas",
-                                                                "No tasks yet",
-                                                            ))
-                                                            .size(12.0)
-                                                            .color(pal.text_secondary),
-                                                        );
-                                                    });
-                                                });
+                                        if col_tasks.is_empty()
+                                            && total_cnt > 0
+                                            && state.adding_in_col != Some(col)
+                                        {
+                                            ui.add_space(10.0);
+                                            ui.vertical_centered(|ui| {
+                                                ui.label(
+                                                    RichText::new(t(
+                                                        lang,
+                                                        "Seret kartu ke sini",
+                                                        "Drop a task here",
+                                                    ))
+                                                    .size(11.2)
+                                                    .color(pal.text_muted),
+                                                );
+                                            });
                                         }
 
                                         for tk in &col_tasks {
@@ -994,7 +1012,7 @@ pub fn render_board_workspace(
                                                 ui.vertical(|ui| {
                                                     ui.set_width((card_inner_w - 3.0).max(115.0));
 
-                                                    // Title
+                                                    // Title + crisp left drag-grip handle (never overlaps buttons below!)
                                                     let title_rt = if col == BoardColumn::Done {
                                                         RichText::new(&tk.title)
                                                             .size(13.0)
@@ -1007,27 +1025,67 @@ pub fn render_board_workspace(
                                                             .strong()
                                                             .color(pal.text_primary)
                                                     };
-                                                    let title_resp = ui
-                                                        .add(
-                                                            egui::Label::new(title_rt)
-                                                                .wrap()
-                                                                .selectable(false)
-                                                                .sense(Sense::click_and_drag()),
-                                                        )
-                                                        .on_hover_cursor(egui::CursorIcon::Grab)
-                                                        .on_hover_text(t(
-                                                            lang,
-                                                            "Klik untuk edit · Seret untuk pindah kolom",
-                                                            "Click to edit · Drag to move column",
-                                                        ));
-                                                    if title_resp.drag_started() {
-                                                        state.dragging_task_id = Some(tk.id.clone());
-                                                        state.dragging_task_title = tk.title.clone();
-                                                    }
-                                                    if title_resp.clicked() {
-                                                        state.editing_task_id = Some(tk.id.clone());
-                                                        state.adding_in_col = None;
-                                                    }
+                                                    ui.horizontal_top(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        // Dedicated 6-dot drag grip handle (easy to grab, never blocks buttons)
+                                                        let (grip_r, grip_resp) = ui.allocate_exact_size(
+                                                            Vec2::new(14.0, 20.0),
+                                                            Sense::drag(),
+                                                        );
+                                                        let dot_c = if grip_resp.hovered() || grip_resp.dragged() {
+                                                            col_accent
+                                                        } else {
+                                                            pal.text_muted
+                                                        };
+                                                        for row in 0..3 {
+                                                            for col_d in 0..2 {
+                                                                ui.painter().circle_filled(
+                                                                    Pos2::new(
+                                                                        grip_r.left() + 3.5 + col_d as f32 * 5.0,
+                                                                        grip_r.top() + 4.5 + row as f32 * 5.0,
+                                                                    ),
+                                                                    1.3,
+                                                                    dot_c,
+                                                                );
+                                                            }
+                                                        }
+                                                        let grip_resp = grip_resp
+                                                            .on_hover_cursor(egui::CursorIcon::Grab)
+                                                            .on_hover_text(t(
+                                                                lang,
+                                                                "Seret untuk pindah kolom",
+                                                                "Drag to move column",
+                                                            ));
+                                                        if grip_resp.drag_started() {
+                                                            state.dragging_task_id = Some(tk.id.clone());
+                                                            state.dragging_task_title = tk.title.clone();
+                                                        }
+
+                                                        let title_resp = ui
+                                                            .add(
+                                                                egui::Label::new(title_rt)
+                                                                    .wrap()
+                                                                    .selectable(false)
+                                                                    .sense(Sense::click_and_drag()),
+                                                            )
+                                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                            .on_hover_text(t(
+                                                                lang,
+                                                                "Klik untuk edit · Seret untuk pindah kolom",
+                                                                "Click to edit · Drag to move column",
+                                                            ));
+                                                        if title_resp.dragged()
+                                                            && state.dragging_task_id.is_none()
+                                                            && title_resp.drag_delta().length() > 3.0
+                                                        {
+                                                            state.dragging_task_id = Some(tk.id.clone());
+                                                            state.dragging_task_title = tk.title.clone();
+                                                        }
+                                                        if title_resp.clicked() {
+                                                            state.editing_task_id = Some(tk.id.clone());
+                                                            state.adding_in_col = None;
+                                                        }
+                                                    });
 
                                                     // Optional description preview
                                                     if !tk.description.trim().is_empty() {
@@ -1304,13 +1362,17 @@ pub fn render_board_workspace(
                                                     });
                                                 });
                                             });
-                                            // Crisp 3px left priority accent stripe inside the card
+                                            // Curved full-edge left priority accent stripe following the card's exact 11px corners
                                             let cr = card_resp.response.rect;
-                                            let stripe = Rect::from_min_max(
-                                                Pos2::new(cr.left() + 1.0, cr.top() + 8.0),
-                                                Pos2::new(cr.left() + 4.0, cr.bottom() - 8.0),
+                                            let stripe_clip = Rect::from_min_max(
+                                                cr.min,
+                                                Pos2::new(cr.left() + 4.5, cr.bottom()),
                                             );
-                                            ui.painter().rect_filled(stripe, CornerRadius::same(2), pstripe);
+                                            ui.painter().with_clip_rect(stripe_clip).rect_filled(
+                                                cr,
+                                                CornerRadius::same(11),
+                                                pstripe,
+                                            );
                                         }
 
                                         // Inline "+ Add task" form inside this column
@@ -1419,40 +1481,20 @@ pub fn render_board_workspace(
                                         }
                                     });
 
-                                // Bottom "+ Add task" button per column with crisp contrast
-                                ui.add_space(6.0);
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(t(lang, "+ Tambah tugas", "+ Add task"))
-                                                .size(12.0)
-                                                .strong()
-                                                .color(pal.text_primary),
-                                        )
-                                        .fill(cv.btn_bg)
-                                        .stroke(Stroke::new(1.0_f32, cv.btn_border))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(Vec2::new(col_inner_w, 28.0)),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    state.adding_in_col = Some(col);
-                                    state.editing_task_id = None;
-                                    state.draft_title.clear();
-                                    state.draft_tag.clear();
-                                    state.draft_book_id = state.filter_book_id.clone();
-                                }
                             });
                         });
-                    // Crisp 3px colored top accent bar for instant column recognition
+                    // Curved full-edge top accent cap following the column's exact 14px rounded corners
                     let r = col_resp.response.rect;
                     col_rects.push((col, r));
-                    let top_bar = Rect::from_min_max(
-                        Pos2::new(r.left() + 14.0, r.top() + 1.0),
-                        Pos2::new(r.right() - 14.0, r.top() + 4.0),
+                    let top_clip = Rect::from_min_max(
+                        r.min,
+                        Pos2::new(r.right(), r.top() + 4.5),
                     );
-                    ui.painter().rect_filled(top_bar, CornerRadius::same(2), col_accent);
+                    ui.painter().with_clip_rect(top_clip).rect_filled(
+                        r,
+                        CornerRadius::same(14),
+                        col_accent,
+                    );
                     // Highlight column border if pointer hovers over it while dragging a card
                     if is_dragging_any {
                         if let Some(pp) = pointer_pos {

@@ -319,6 +319,8 @@ pub fn parse_claude_stream_line(line: &str) -> Vec<TermStreamEvent> {
 pub struct ClaudeTerminal {
     pub open: bool,
     pub height: f32,
+    pub maximized: bool,
+    restore_height: f32,
     pub input: String,
     pub entries: Vec<TermEntry>,
     pub history: Vec<String>,
@@ -349,11 +351,33 @@ pub struct ClaudeTerminal {
     stt_rx: Option<Receiver<stt::LiveSttEvent>>,
 }
 
+fn terminal_height_file() -> PathBuf {
+    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("catatan-notebook").join("terminal_height.txt")
+}
+
+fn load_saved_terminal_height() -> f32 {
+    std::fs::read_to_string(terminal_height_file())
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|h| h.is_finite() && *h >= 160.0 && *h <= 900.0)
+        .unwrap_or(260.0)
+}
+
+fn save_terminal_height(h: f32) {
+    let path = terminal_height_file();
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let _ = std::fs::write(path, format!("{h:.0}"));
+}
+
 impl Default for ClaudeTerminal {
     fn default() -> Self {
         let cwd = dirs::home_dir()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
+        let saved_h = load_saved_terminal_height();
         let cli_ready = claude::find_claude_cli().is_some();
         let welcome = if cli_ready {
             "Claude Terminal siap (terhubung ke Claude CLI lokal). Ketik pesan atau /help untuk daftar perintah."
@@ -363,7 +387,9 @@ impl Default for ClaudeTerminal {
         let allowed_tools = load_claude_settings_allowed_tools();
         Self {
             open: false,
-            height: 250.0,
+            height: saved_h,
+            maximized: false,
+            restore_height: saved_h,
             input: String::new(),
             entries: vec![TermEntry {
                 role: TermRole::System,
@@ -735,12 +761,17 @@ impl ClaudeTerminal {
         let mint = Color32::from_rgb(41, 245, 158);
         let cyan = Color32::from_rgb(56, 189, 248);
 
-        let max_panel_h = (ctx.screen_rect().height() * 0.72).max(240.0);
-        self.height = self.height.clamp(160.0, max_panel_h);
+        let max_panel_h = (ctx.screen_rect().height() * 0.78).max(240.0);
+        let effective_h = if self.maximized {
+            max_panel_h
+        } else {
+            self.height = self.height.clamp(160.0, max_panel_h);
+            self.height
+        };
 
         egui::TopBottomPanel::bottom("claude_terminal_panel")
             .resizable(false)
-            .exact_height(self.height)
+            .exact_height(effective_h)
             .frame(
                 Frame::new()
                     .fill(term_bg)
@@ -750,7 +781,7 @@ impl ClaudeTerminal {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
 
-                // 0. Smooth, deterministic top drag-resize handle (never shrinks or snaps back!)
+                // 0. Smooth, deterministic top drag-resize handle (remembers last height!)
                 let (handle_rect, handle_resp) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), 6.0),
                     egui::Sense::drag(),
@@ -766,7 +797,6 @@ impl ClaudeTerminal {
                         pal.accent,
                     );
                 } else {
-                    // Subtle center grip pill so the resize handle is discoverable
                     ui.painter().rect_filled(
                         egui::Rect::from_center_size(handle_rect.center(), Vec2::new(42.0, 2.5)),
                         CornerRadius::same(2),
@@ -774,8 +804,13 @@ impl ClaudeTerminal {
                     );
                 }
                 if handle_resp.dragged() {
+                    self.maximized = false;
                     self.height = (self.height - handle_resp.drag_delta().y).clamp(160.0, max_panel_h);
+                    self.restore_height = self.height;
                     ctx.request_repaint();
+                }
+                if handle_resp.drag_stopped() {
+                    save_terminal_height(self.height);
                 }
 
                 // 1. Terminal Header Strip
@@ -847,10 +882,11 @@ impl ClaudeTerminal {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("×").size(14.0).color(pal.text_muted),
+                                            RichText::new("×").size(14.0).color(pal.text_secondary),
                                         )
                                         .frame(false),
                                     )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(t(
                                         lang,
                                         "Tutup Claude Terminal (Ctrl+`)",
@@ -859,6 +895,37 @@ impl ClaudeTerminal {
                                     .clicked()
                                 {
                                     self.open = false;
+                                }
+
+                                // Maximize / Restore terminal height button
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(if self.maximized { "▾" } else { "▴" })
+                                                .size(13.0)
+                                                .strong()
+                                                .color(pal.text_secondary),
+                                        )
+                                        .fill(pal.bg_card)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(Vec2::new(22.0, 20.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(if self.maximized {
+                                        t(lang, "Kembalikan ukuran terminal", "Restore terminal height")
+                                    } else {
+                                        t(lang, "Perbesar panel terminal", "Maximize terminal panel")
+                                    })
+                                    .clicked()
+                                {
+                                    if self.maximized {
+                                        self.maximized = false;
+                                        self.height = self.restore_height.clamp(160.0, max_panel_h);
+                                    } else {
+                                        self.restore_height = self.height;
+                                        self.maximized = true;
+                                    }
                                 }
 
                                 if ui
@@ -1163,7 +1230,7 @@ impl ClaudeTerminal {
                                                                                 .color(if recently_copied {
                                                                                     mint
                                                                                 } else {
-                                                                                    pal.text_muted
+                                                                                    pal.text_primary
                                                                                 }),
                                                                         )
                                                                         .fill(pal.bg_card)
@@ -2498,11 +2565,15 @@ fn build_term_inline_job(
     };
     let code_fmt = TextFormat {
         font_id: FontId::monospace((size - 0.6).max(10.5)),
-        color: Color32::from_rgb(56, 189, 248),
-        background: if pal.dark {
-            Color32::from_rgba_unmultiplied(56, 189, 248, 24)
+        color: if pal.dark {
+            Color32::from_rgb(125, 211, 252)
         } else {
-            Color32::from_rgba_unmultiplied(33, 108, 222, 22)
+            Color32::from_rgb(24, 88, 186)
+        },
+        background: if pal.dark {
+            Color32::from_rgb(22, 46, 66)
+        } else {
+            Color32::from_rgb(226, 238, 255)
         },
         ..Default::default()
     };
@@ -2532,15 +2603,35 @@ fn build_term_inline_job(
                 continue;
             }
         }
-        // Bold: **...** or __...__
+        // Bold: **...** or __...__ (also renders nested `code` cleanly without raw backticks!)
         if i + 1 < n && ((chars[i] == '*' && chars[i + 1] == '*') || (chars[i] == '_' && chars[i + 1] == '_')) {
             let delim = chars[i];
             if let Some(end) = (i + 2..n.saturating_sub(1))
                 .find(|&k| chars[k] == delim && chars[k + 1] == delim)
             {
                 flush(&mut job, &mut buf, &normal_fmt);
-                let inner: String = chars[i + 2..end].iter().collect();
-                job.append(&inner, 0.0, bold_fmt.clone());
+                let inner_chars = &chars[i + 2..end];
+                let mut j = 0;
+                let mut bbuf = String::new();
+                while j < inner_chars.len() {
+                    if inner_chars[j] == '`' {
+                        if let Some(cend) = (j + 1..inner_chars.len()).find(|&k| inner_chars[k] == '`') {
+                            if !bbuf.is_empty() {
+                                job.append(&bbuf, 0.0, bold_fmt.clone());
+                                bbuf.clear();
+                            }
+                            let code_inner: String = inner_chars[j + 1..cend].iter().collect();
+                            job.append(&format!(" {code_inner} "), 0.0, code_fmt.clone());
+                            j = cend + 1;
+                            continue;
+                        }
+                    }
+                    bbuf.push(inner_chars[j]);
+                    j += 1;
+                }
+                if !bbuf.is_empty() {
+                    job.append(&bbuf, 0.0, bold_fmt.clone());
+                }
                 i = end + 2;
                 continue;
             }
@@ -2618,15 +2709,17 @@ fn render_term_claude_markdown(
                     if *indent > 0 {
                         ui.add_space((*indent as f32 * 14.0).min(42.0));
                     }
+                    ui.add_space(10.0);
                     ui.label(
                         RichText::new(marker)
                             .font(bold_font(12.6))
                             .color(cyan),
                     );
+                    ui.add_space(6.0);
                     let job = build_term_inline_job(text, 12.6, pal.text_primary, pal, false);
                     ui.add(egui::Label::new(job).wrap().selectable(true));
                 });
-                ui.add_space(2.0);
+                ui.add_space(3.0);
             }
             TermMdBlock::CodeBlock { lang, code } => {
                 let code_bg = if pal.dark {

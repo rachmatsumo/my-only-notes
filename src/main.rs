@@ -2659,7 +2659,7 @@ impl CatatanApp {
                     ui.add_space(14.0);
 
                     // Sleek Pill Search Box
-                    let search_w = (ui.available_width() - 710.0).clamp(150.0, 320.0);
+                    let search_w = (ui.available_width() - 510.0).clamp(180.0, 380.0);
                     let search_frame = Frame::new()
                         .fill(pal.bg_input)
                         .stroke(Stroke::new(1.0_f32, pal.border))
@@ -3099,6 +3099,32 @@ impl CatatanApp {
                                             ui.close_menu();
                                         }
                                         ui.separator();
+                                        let arch_menu_lbl = if archived_count > 0 {
+                                            format!(
+                                                "{} ({archived_count})...",
+                                                t(lang, "Arsip Catatan", "Archived Notes")
+                                            )
+                                        } else {
+                                            t(lang, "Arsip Catatan...", "Archived Notes...")
+                                                .to_string()
+                                        };
+                                        if ui.button(arch_menu_lbl).clicked() {
+                                            trigger_archive_modal = true;
+                                            ui.close_menu();
+                                        }
+                                        let trash_menu_lbl = if trash_count > 0 {
+                                            format!(
+                                                "{} ({trash_count})...",
+                                                t(lang, "Sampah (30 hari)", "Trash (30 days)")
+                                            )
+                                        } else {
+                                            t(lang, "Sampah...", "Trash...").to_string()
+                                        };
+                                        if ui.button(trash_menu_lbl).clicked() {
+                                            trigger_trash_modal = true;
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
                                         if ui
                                             .button(t(
                                                 lang,
@@ -3304,65 +3330,7 @@ impl CatatanApp {
                             toggle_lang = true;
                         }
 
-                        // 3b. Uniform 34px Trash (Sampah) pill — placed right after Archive (visually: Lock | Archive | Trash)
-                        let trash_lbl = if trash_count > 0 {
-                            format!("{} ({trash_count})", t(lang, "Sampah", "Trash"))
-                        } else {
-                            t(lang, "Sampah", "Trash").to_string()
-                        };
-                        let trash_fg = if trash_count > 0 {
-                            pal.danger
-                        } else {
-                            pal.text_primary
-                        };
-                        if pill_icon_btn(
-                            ui,
-                            pal,
-                            &trash_lbl,
-                            pal.bg_card,
-                            trash_fg,
-                            t(
-                                lang,
-                                "Pulihkan atau hapus permanen item yang dihapus (30 hari)",
-                                "Restore or permanently delete removed items (30 days)",
-                            ),
-                            draw_trash_icon,
-                        )
-                        .clicked()
-                        {
-                            trigger_trash_modal = true;
-                        }
-
-                        // 3a. Uniform 34px Archive (Arsip) pill — right after Lock
-                        let arch_lbl = if archived_count > 0 {
-                            format!("{} ({archived_count})", t(lang, "Arsip", "Archive"))
-                        } else {
-                            t(lang, "Arsip", "Archive").to_string()
-                        };
-                        let arch_fg = if archived_count > 0 {
-                            pal.amber
-                        } else {
-                            pal.text_primary
-                        };
-                        if pill_icon_btn(
-                            ui,
-                            pal,
-                            &arch_lbl,
-                            pal.bg_card,
-                            arch_fg,
-                            t(
-                                lang,
-                                "Lihat, pulihkan, atau kelola catatan yang diarsipkan",
-                                "View, restore, or manage archived notes",
-                            ),
-                            draw_archive_icon,
-                        )
-                        .clicked()
-                        {
-                            trigger_archive_modal = true;
-                        }
-
-                        // 4. Uniform 34px Lock / Security pill button
+                        // 4. Uniform 34px Lock / Security pill button (Archive & Trash moved cleanly into ••• → Data & Security)
                         if current_locked && current_unlocked {
                             let sec_popup_id = ui.make_persistent_id("header_security_popup");
                             let sec_resp = pill_icon_btn(
