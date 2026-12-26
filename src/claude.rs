@@ -197,7 +197,7 @@ pub fn build_user_prompt(master_prompt: &MasterPrompt, page_title: &str, note_bo
 
 fn call_claude_cli(prompt: &str) -> Result<String, String> {
     let bin = find_claude_cli().ok_or_else(|| {
-        "Claude CLI ('claude') tidak ditemukan di Ubuntu Anda. Pilih mode 'Anthropic API Key' atau pasang Claude CLI terlebih dahulu.".to_string()
+        "Claude CLI ('claude') tidak ditemukan di perangkat Anda. Pilih mode 'Anthropic API Key' atau pasang Claude CLI terlebih dahulu.".to_string()
     })?;
 
     let mut child = Command::new(&bin)

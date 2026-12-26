@@ -279,6 +279,11 @@ pub fn render_inline_span(
         let mut rt = RichText::new(s.as_str()).color(style.color);
         if style.monospace {
             rt = rt.font(FontId::monospace((style.size - 1.0).max(11.0)));
+        } else if style.bold {
+            rt = rt.font(FontId::new(
+                style.size,
+                egui::FontFamily::Name("Bold".into()),
+            ));
         } else {
             rt = rt.size(style.size);
         }

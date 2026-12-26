@@ -23,6 +23,219 @@ pub const SWATCH_COLORS: &[(&str, &str)] = &[
     ("Ungu", "#8B5CF6"),
 ];
 
+/// Persisted workspace layout so reopening the app restores the exact book, section,
+/// open note tabs, active tab, sidebar state, and collapsed sections from when it was closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_book: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_page: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_tabs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub sidebar_open: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_sections: Vec<String>,
+    #[serde(default)]
+    pub show_home: bool,
+    #[serde(default)]
+    pub show_board: bool,
+}
+
+impl Default for WorkspaceSession {
+    fn default() -> Self {
+        Self {
+            selected_book: None,
+            selected_section: None,
+            selected_page: None,
+            open_tabs: Vec::new(),
+            sidebar_open: true,
+            collapsed_sections: Vec::new(),
+            show_home: false,
+            show_board: false,
+        }
+    }
+}
+
+/// Kanban column status for Board tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BoardColumn {
+    Todo,
+    InProgress,
+    Review,
+    Done,
+}
+
+impl BoardColumn {
+    pub const ALL: [BoardColumn; 4] = [
+        BoardColumn::Todo,
+        BoardColumn::InProgress,
+        BoardColumn::Review,
+        BoardColumn::Done,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BoardColumn::Todo => "To Do",
+            BoardColumn::InProgress => "In Progress",
+            BoardColumn::Review => "Review",
+            BoardColumn::Done => "Done",
+        }
+    }
+
+    pub fn progress_pct(self) -> u8 {
+        match self {
+            BoardColumn::Todo => 0,
+            BoardColumn::InProgress => 50,
+            BoardColumn::Review => 80,
+            BoardColumn::Done => 100,
+        }
+    }
+
+    pub fn prev(self) -> Option<BoardColumn> {
+        match self {
+            BoardColumn::Todo => None,
+            BoardColumn::InProgress => Some(BoardColumn::Todo),
+            BoardColumn::Review => Some(BoardColumn::InProgress),
+            BoardColumn::Done => Some(BoardColumn::Review),
+        }
+    }
+
+    pub fn next(self) -> Option<BoardColumn> {
+        match self {
+            BoardColumn::Todo => Some(BoardColumn::InProgress),
+            BoardColumn::InProgress => Some(BoardColumn::Review),
+            BoardColumn::Review => Some(BoardColumn::Done),
+            BoardColumn::Done => None,
+        }
+    }
+}
+
+/// Priority level for a Kanban Board task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BoardPriority {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+/// Kanban task card optionally linked to a Notebook (Project), source Note, and Gantt task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardTask {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub column: BoardColumn,
+    #[serde(default)]
+    pub priority: BoardPriority,
+    #[serde(default)]
+    pub tag: String,
+    /// Optional due date in `"YYYY-MM-DD"` format.
+    #[serde(default)]
+    pub due_date: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gantt_task_id: Option<String>,
+    #[serde(default = "now_stamp")]
+    pub created: String,
+}
+
+/// Customizable desktop application or web URL shortcut shown in the Home App Launcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppShortcut {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default = "default_book_color")]
+    pub color: String,
+}
+
+/// User-scheduled event / agenda attached to a specific date on the Home Mini Calendar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarAgenda {
+    pub id: String,
+    /// Date in `"YYYY-MM-DD"` format.
+    pub date: String,
+    /// Optional start time in `"HH:MM"` format (empty for all-day).
+    #[serde(default)]
+    pub time: String,
+    pub title: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default = "default_book_color")]
+    pub color: String,
+}
+
+/// Configurable clock alarm with optional daily repeat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlarmItem {
+    pub id: String,
+    /// Trigger time in 24-hour `"HH:MM"` format.
+    pub time: String,
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub repeat_daily: bool,
+    /// Last `"YYYY-MM-DD HH:MM"` stamp when this alarm rang so it rings at most once per minute.
+    #[serde(default)]
+    pub last_triggered: String,
+}
+
+pub fn default_app_shortcuts() -> Vec<AppShortcut> {
+    #[cfg(target_os = "linux")]
+    let items = [
+        ("Browser", "xdg-open https://", "#38BDF8"),
+        ("Files", "xdg-open ~", "#FBBF24"),
+        ("Terminal", "x-terminal-emulator", "#34D399"),
+        ("VS Code", "code", "#818CF8"),
+        ("Calendar", "xdg-open https://calendar.google.com", "#FB7185"),
+    ];
+    #[cfg(target_os = "windows")]
+    let items = [
+        ("Browser", "https://", "#38BDF8"),
+        ("Explorer", "explorer", "#FBBF24"),
+        ("Terminal", "wt", "#34D399"),
+        ("VS Code", "code", "#818CF8"),
+        ("Notepad", "notepad", "#FB7185"),
+    ];
+    #[cfg(target_os = "macos")]
+    let items = [
+        ("Browser", "https://", "#38BDF8"),
+        ("Finder", "open ~", "#FBBF24"),
+        ("Terminal", "open -a Terminal", "#34D399"),
+        ("VS Code", "open -a 'Visual Studio Code'", "#818CF8"),
+        ("Calendar", "open -a Calendar", "#FB7185"),
+    ];
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    let items = [("Browser", "https://", "#38BDF8")];
+
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, cmd, color))| AppShortcut {
+            id: format!("default-shortcut-{i}"),
+            name: name.into(),
+            command: cmd.into(),
+            color: color.into(),
+        })
+        .collect()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotebookStore {
     pub books: Vec<Book>,
@@ -40,6 +253,27 @@ pub struct NotebookStore {
     /// Deleted Books/Sections/Pages kept for `TRASH_RETENTION_DAYS` days before auto-purge.
     #[serde(default)]
     pub trash: Vec<TrashItem>,
+    /// Last active book, section, open tabs, and active tab restored on next launch.
+    #[serde(default)]
+    pub session: WorkspaceSession,
+    /// Optional user-specified city for the Home Dashboard weather widget (empty = auto-detect).
+    #[serde(default)]
+    pub weather_city: String,
+    /// Quick-launch application / URL shortcuts shown in the Home Dashboard App Launcher.
+    #[serde(default = "default_app_shortcuts")]
+    pub app_shortcuts: Vec<AppShortcut>,
+    /// Calendar agenda entries shown and managed in the Home Mini Calendar.
+    #[serde(default)]
+    pub agendas: Vec<CalendarAgenda>,
+    /// Clock alarms managed in the Home Alarm tool.
+    #[serde(default)]
+    pub alarms: Vec<AlarmItem>,
+    /// Kanban Board tasks (converted from Notes/checklists or added directly, synced with Gantt).
+    #[serde(default)]
+    pub board_tasks: Vec<BoardTask>,
+    /// Idle minutes before unlocked encrypted vault pages are automatically re-locked (0 = off).
+    #[serde(default = "default_vault_auto_lock_mins")]
+    pub vault_auto_lock_mins: u32,
 }
 
 /// How long a deleted item stays recoverable in the Trash before it is purged for good.
@@ -99,6 +333,10 @@ impl TrashItem {
 
 fn default_dark_mode() -> bool {
     true
+}
+
+fn default_vault_auto_lock_mins() -> u32 {
+    10
 }
 
 fn default_show_coolby() -> bool {
@@ -208,6 +446,14 @@ pub struct GanttTask {
     pub milestone: bool,
 }
 
+/// A lightweight historical revision of a non-encrypted page for 1-click rollback.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PageSnapshot {
+    pub saved_at: String,
+    pub title: String,
+    pub body: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page {
     pub id: String,
@@ -238,6 +484,9 @@ pub struct Page {
     /// Optional project schedule / timeline tasks rendered in the interactive Gantt chart.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gantt_tasks: Vec<GanttTask>,
+    /// Up to 10 local version snapshots (never stored for encrypted pages).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<PageSnapshot>,
     /// Decrypted plaintext kept only in memory while unlocked for the session.
     #[serde(skip)]
     pub plain: Option<String>,
@@ -259,12 +508,47 @@ impl Page {
         self.meta != before
     }
 
+    /// Returns `true` when this page is still a brand-new blank/untitled note with no content,
+    /// so deleting it discards it cleanly instead of cluttering the Trash.
+    pub fn is_blank_untitled(&self) -> bool {
+        let t = self.title.trim();
+        let default_title = t.is_empty()
+            || t.eq_ignore_ascii_case("Halaman Baru")
+            || t.eq_ignore_ascii_case("Catatan Baru")
+            || t.eq_ignore_ascii_case("Untitled Note")
+            || t.eq_ignore_ascii_case("New Note");
+        let body_empty = !self.locked && self.body.trim().is_empty();
+        default_title && body_empty && self.gantt_tasks.is_empty() && self.reminder.is_none()
+    }
+
     /// Count of populated metadata entries (both key and value non-empty).
     pub fn populated_meta_count(&self) -> usize {
         self.meta
             .iter()
             .filter(|m| !m.key.trim().is_empty() && !m.value.trim().is_empty())
             .count()
+    }
+
+    /// Records a local revision snapshot if this page is not encrypted and content changed
+    /// since the latest snapshot. Keeps at most 10 snapshots per page.
+    pub fn record_snapshot(&mut self) {
+        if self.locked {
+            return;
+        }
+        if let Some(last) = self.snapshots.first() {
+            if last.title == self.title && last.body == self.body {
+                return;
+            }
+        }
+        self.snapshots.insert(
+            0,
+            PageSnapshot {
+                saved_at: now_stamp(),
+                title: self.title.clone(),
+                body: self.body.clone(),
+            },
+        );
+        self.snapshots.truncate(10);
     }
 }
 
@@ -292,6 +576,7 @@ pub fn new_page(title: impl Into<String>, body: impl Into<String>) -> Page {
         reminder: None,
         meta: Vec::new(),
         gantt_tasks: Vec::new(),
+        snapshots: Vec::new(),
         plain: None,
     }
 }
@@ -309,7 +594,49 @@ pub fn new_section(name: impl Into<String>, color: impl Into<String>, pages: Vec
     }
 }
 
+pub fn sync_config_file() -> PathBuf {
+    let base = dirs::config_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("catatan-notebook").join("data_dir.txt")
+}
+
+/// Returns the user-configured custom sync/data directory if set and valid.
+pub fn custom_data_dir() -> Option<PathBuf> {
+    let raw = fs::read_to_string(sync_config_file()).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+/// Persists (or clears when `None`) the custom sync/data directory override.
+pub fn set_custom_data_dir(dir: Option<&Path>) -> Result<(), String> {
+    let cfg = sync_config_file();
+    if let Some(parent) = cfg.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Gagal membuat folder konfigurasi: {e}"))?;
+    }
+    match dir {
+        Some(d) => {
+            fs::create_dir_all(d).map_err(|e| format!("Gagal membuat folder sync: {e}"))?;
+            fs::write(&cfg, d.to_string_lossy().as_bytes())
+                .map_err(|e| format!("Gagal menyimpan lokasi sync: {e}"))?;
+        }
+        None => {
+            if cfg.exists() {
+                let _ = fs::remove_file(&cfg);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn default_data_file() -> PathBuf {
+    if let Some(custom) = custom_data_dir() {
+        return custom.join("notebooks.json");
+    }
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
     base.join("catatan-notebook").join("notebooks.json")
 }
@@ -343,6 +670,20 @@ pub fn sample_data() -> NotebookStore {
     );
     todo_page.color = Some("#34D399".into());
 
+    let personal_book_id = new_id();
+    let work_book_id = new_id();
+    let sprint_sec_id = new_id();
+    let sprint_page = new_page(
+        "Target Minggu Ini",
+        "# Target Utama\n\n- [ ] Tinjau progres desain antarmuka\n- [ ] Siapkan presentasi hari Jumat\n- [x] Dokumentasikan alur kerja tim",
+    );
+    let sprint_page_id = sprint_page.id.clone();
+    let welcome_page_id = welcome_page.id.clone();
+    let today_str = Local::now().format("%Y-%m-%d").to_string();
+    let due_3d = (Local::now().date_naive() + chrono::Duration::days(3))
+        .format("%Y-%m-%d")
+        .to_string();
+
     let store = NotebookStore {
         dark_mode: true,
         show_coolby: true,
@@ -350,9 +691,73 @@ pub fn sample_data() -> NotebookStore {
         coolby_size: default_coolby_size(),
         lang: Lang::Id,
         trash: Vec::new(),
+        session: WorkspaceSession::default(),
+        weather_city: String::new(),
+        app_shortcuts: default_app_shortcuts(),
+        agendas: Vec::new(),
+        alarms: Vec::new(),
+        vault_auto_lock_mins: default_vault_auto_lock_mins(),
+        board_tasks: vec![
+            BoardTask {
+                id: new_id(),
+                title: "Tinjau progres desain antarmuka".into(),
+                description: "Dari catatan Target Minggu Ini".into(),
+                column: BoardColumn::Todo,
+                priority: BoardPriority::High,
+                tag: "desain".into(),
+                due_date: due_3d.clone(),
+                book_id: Some(work_book_id.clone()),
+                section_id: Some(sprint_sec_id.clone()),
+                note_id: Some(sprint_page_id.clone()),
+                gantt_task_id: None,
+                created: now_stamp(),
+            },
+            BoardTask {
+                id: new_id(),
+                title: "Siapkan presentasi hari Jumat".into(),
+                description: "Susun slide ringkasan progres proyek".into(),
+                column: BoardColumn::InProgress,
+                priority: BoardPriority::Medium,
+                tag: "sprint".into(),
+                due_date: due_3d,
+                book_id: Some(work_book_id.clone()),
+                section_id: Some(sprint_sec_id.clone()),
+                note_id: Some(sprint_page_id.clone()),
+                gantt_task_id: None,
+                created: now_stamp(),
+            },
+            BoardTask {
+                id: new_id(),
+                title: "Rapikan catatan proyek bulan ini".into(),
+                description: "Tinjau dan arsipkan catatan lama".into(),
+                column: BoardColumn::Review,
+                priority: BoardPriority::Low,
+                tag: "dok".into(),
+                due_date: today_str.clone(),
+                book_id: Some(personal_book_id.clone()),
+                section_id: Some(quick_sec_id.clone()),
+                note_id: Some(welcome_page_id),
+                gantt_task_id: None,
+                created: now_stamp(),
+            },
+            BoardTask {
+                id: new_id(),
+                title: "Dokumentasikan alur kerja tim".into(),
+                description: "Selesai dan siap dibagikan".into(),
+                column: BoardColumn::Done,
+                priority: BoardPriority::Medium,
+                tag: "tim".into(),
+                due_date: today_str,
+                book_id: Some(work_book_id.clone()),
+                section_id: Some(sprint_sec_id.clone()),
+                note_id: Some(sprint_page_id),
+                gantt_task_id: None,
+                created: now_stamp(),
+            },
+        ],
         books: vec![
             Book {
-                id: new_id(),
+                id: personal_book_id,
                 name: "Buku Pribadi".into(),
                 color: "#2DD4BF".into(),
                 sections: vec![
@@ -423,20 +828,17 @@ pub fn sample_data() -> NotebookStore {
                 ],
             },
             Book {
-                id: new_id(),
+                id: work_book_id,
                 name: "Kerja & Proyek".into(),
                 color: "#FBBF24".into(),
                 sections: vec![Section {
-                    id: new_id(),
+                    id: sprint_sec_id,
                     name: "Sprint Mingguan".into(),
                     color: "#FB923C".into(),
                     icon: Some("bolt".into()),
                     parent_id: None,
                     is_divider: false,
-                    pages: vec![new_page(
-                        "Target Minggu Ini",
-                        "# Target Utama\n\n- [ ] Tinjau progres desain antarmuka\n- [ ] Siapkan presentasi hari Jumat\n- [x] Dokumentasikan alur kerja tim",
-                    )],
+                    pages: vec![sprint_page],
                 }],
             },
         ],
@@ -445,6 +847,106 @@ pub fn sample_data() -> NotebookStore {
 }
 
 impl NotebookStore {
+    /// Resolves `self.session` against the live books/sections/pages in this store, pruning any
+    /// deleted or archived IDs while preserving the exact last book, section, open tabs, and
+    /// active tab.
+    pub fn resolve_restored_session(&self) -> WorkspaceSession {
+        use std::collections::{HashMap, HashSet};
+
+        let mut page_loc: HashMap<&str, (&str, &str)> = HashMap::new();
+        let mut valid_sec_ids: HashSet<&str> = HashSet::new();
+        for b in &self.books {
+            for s in &b.sections {
+                valid_sec_ids.insert(s.id.as_str());
+                if s.is_divider {
+                    continue;
+                }
+                for p in &s.pages {
+                    if !p.archived {
+                        page_loc.insert(p.id.as_str(), (b.id.as_str(), s.id.as_str()));
+                    }
+                }
+            }
+        }
+
+        // Preserve exact open tab order, removing duplicates and stale/archived IDs.
+        let mut seen_tabs = HashSet::new();
+        let mut open_tabs: Vec<String> = Vec::new();
+        for pid in &self.session.open_tabs {
+            if page_loc.contains_key(pid.as_str()) && seen_tabs.insert(pid.clone()) {
+                open_tabs.push(pid.clone());
+            }
+        }
+
+        // Restore active tab if it still exists (and ensure it's in open_tabs).
+        let selected_page = self
+            .session
+            .selected_page
+            .as_deref()
+            .filter(|pid| page_loc.contains_key(*pid))
+            .map(|pid| pid.to_string());
+        if let Some(ref pid) = selected_page {
+            if seen_tabs.insert(pid.clone()) {
+                open_tabs.push(pid.clone());
+            }
+        }
+
+        // Restore book & section: match the active tab's location if a tab is active;
+        // otherwise keep the last visited book & section (or fall back to the first book/section).
+        let (selected_book, selected_section) = if let Some(ref pid) = selected_page {
+            let (bid, sid) = page_loc[pid.as_str()];
+            (Some(bid.to_string()), Some(sid.to_string()))
+        } else if let Some(saved_bid) = self.session.selected_book.as_deref() {
+            if let Some(book) = self.books.iter().find(|b| b.id == saved_bid) {
+                let sec_id = self
+                    .session
+                    .selected_section
+                    .as_deref()
+                    .filter(|sid| book.sections.iter().any(|s| s.id == *sid && !s.is_divider))
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        book.sections
+                            .iter()
+                            .find(|s| !s.is_divider)
+                            .map(|s| s.id.clone())
+                    });
+                (Some(book.id.clone()), sec_id)
+            } else {
+                let b = self.books.first();
+                (
+                    b.map(|bk| bk.id.clone()),
+                    b.and_then(|bk| bk.sections.iter().find(|s| !s.is_divider))
+                        .map(|s| s.id.clone()),
+                )
+            }
+        } else {
+            let b = self.books.first();
+            (
+                b.map(|bk| bk.id.clone()),
+                b.and_then(|bk| bk.sections.iter().find(|s| !s.is_divider))
+                    .map(|s| s.id.clone()),
+            )
+        };
+
+        let collapsed_sections: Vec<String> = self
+            .session
+            .collapsed_sections
+            .iter()
+            .filter(|sid| valid_sec_ids.contains(sid.as_str()))
+            .cloned()
+            .collect();
+
+        WorkspaceSession {
+            selected_book,
+            selected_section,
+            selected_page,
+            open_tabs,
+            sidebar_open: self.session.sidebar_open,
+            collapsed_sections,
+            show_home: self.session.show_home,
+            show_board: self.session.show_board,
+        }
+    }
     pub fn load(path: &Path) -> Self {
         let mut store = match fs::read_to_string(path) {
             Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| sample_data()),
@@ -665,11 +1167,15 @@ impl NotebookStore {
     }
 
     /// Moves `page_id` out of `section_id` and into the Trash.
+    /// Brand-new blank/untitled notes are discarded directly without cluttering the Trash.
     pub fn trash_page(&mut self, section_id: &str, page_id: &str) -> bool {
         for book in &mut self.books {
             if let Some(sec) = book.sections.iter_mut().find(|s| s.id == section_id) {
                 if let Some(ppos) = sec.pages.iter().position(|p| p.id == page_id) {
                     let page = sec.pages.remove(ppos);
+                    if page.is_blank_untitled() {
+                        return true;
+                    }
                     let book_id = book.id.clone();
                     let book_name = book.name.clone();
                     let section_name = sec.name.clone();
@@ -1246,5 +1752,38 @@ mod tests {
         let json_filled = serde_json::to_string(&page).unwrap();
         let roundtrip: Page = serde_json::from_str(&json_filled).unwrap();
         assert_eq!(roundtrip.meta, page.meta);
+    }
+
+    #[test]
+    fn workspace_session_restores_book_section_open_tabs_and_active_tab() {
+        let mut store = sample_data();
+        let b0 = store.books[0].id.clone();
+        let p0 = store.books[0].sections[0].pages[0].id.clone();
+        let b1 = store.books[1].id.clone();
+        let s1 = store.books[1].sections[0].id.clone();
+        let p1 = store.books[1].sections[0].pages[0].id.clone();
+
+        store.session = WorkspaceSession {
+            selected_book: Some(b0.clone()),
+            selected_section: None,
+            selected_page: Some(p1.clone()),
+            open_tabs: vec![p0.clone(), "deleted-stale-id".into(), p1.clone(), p0.clone()],
+            sidebar_open: false,
+            collapsed_sections: vec![s1.clone(), "missing-sec".into()],
+            show_home: true,
+            show_board: false,
+        };
+
+        // Round-trip through JSON
+        let json = serde_json::to_string(&store).unwrap();
+        let loaded: NotebookStore = serde_json::from_str(&json).unwrap();
+        let restored = loaded.resolve_restored_session();
+
+        assert_eq!(restored.open_tabs, vec![p0, p1.clone()]);
+        assert_eq!(restored.selected_page, Some(p1));
+        assert_eq!(restored.selected_book, Some(b1));
+        assert_eq!(restored.selected_section, Some(s1.clone()));
+        assert!(!restored.sidebar_open);
+        assert_eq!(restored.collapsed_sections, vec![s1]);
     }
 }

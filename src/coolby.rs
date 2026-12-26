@@ -414,6 +414,7 @@ pub enum CoolbyEvent {
 
 pub struct CoolbyPet {
     pub pos: Option<Pos2>,
+    pub minimized: bool,
     pub panel_open: bool,
     pub panel_tab: CoolbyPanelTab,
     pub quick_title: String,
@@ -445,6 +446,7 @@ impl Default for CoolbyPet {
         let now = Instant::now();
         Self {
             pos: None,
+            minimized: false,
             panel_open: false,
             panel_tab: CoolbyPanelTab::Notes,
             quick_title: String::new(),
@@ -532,6 +534,123 @@ impl CoolbyPet {
         }
     }
 
+    /// Renders the live animated 3D Coolby pet docked neatly inside the Claude Terminal's
+    /// dedicated bottom-right pocket (so it NEVER covers terminal output, tables, or the prompt).
+    /// Works even when Coolby is toggled off outside the terminal.
+    /// Returns `true` if the user clicked Coolby to toggle its quick panel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_docked_in_terminal(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        lang: Lang,
+        claude_streaming: bool,
+        animate: bool,
+    ) -> bool {
+        let now = Instant::now();
+        let t_sec = self.t0.elapsed().as_secs_f32();
+        self.tick_companions(lang, animate);
+        if animate {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+
+        if t_sec >= self.next_blink {
+            self.blink_end = t_sec + 0.14;
+            self.next_blink = t_sec + 3.4 + ((t_sec * 17.0).sin().abs() * 2.5);
+        }
+        let blinking = t_sec < self.blink_end;
+
+        let sprites = self.sprites.get_or_insert_with(|| CoolbySprites::load(ctx));
+
+        // Allocate the dedicated pocket column and pin Coolby snugly to the bottom-right
+        let col_rect = ui.available_rect_before_wrap();
+        let pet_w = (col_rect.width() - 8.0).clamp(64.0, 90.0);
+        let pet_h = (pet_w * 1.30).min((col_rect.height() - 22.0).max(74.0));
+        let label_h = 16.0;
+        let pet_top = (col_rect.bottom() - pet_h - label_h - 4.0).max(col_rect.top() + 2.0);
+        let pet_rect = Rect::from_min_size(
+            Pos2::new(col_rect.center().x - pet_w * 0.5, pet_top),
+            Vec2::new(pet_w, pet_h),
+        );
+
+        let resp = ui.interact(
+            pet_rect,
+            Id::new("coolby_terminal_docked_pet"),
+            Sense::click(),
+        );
+        let target_hover = if resp.hovered() { 1.0 } else { 0.0 };
+        self.hover_cool += (target_hover - self.hover_cool) * 0.25;
+
+        let active_scene = if claude_streaming {
+            CoolbyScene::Work
+        } else {
+            self.scene
+        };
+        let active_mood = if claude_streaming {
+            CoolbyMood::Happy
+        } else if now < self.mood_until {
+            self.mood
+        } else {
+            CoolbyMood::Normal
+        };
+
+        draw_coolby_sprite(
+            ui.painter(),
+            sprites,
+            pet_rect,
+            t_sec,
+            active_mood,
+            blinking,
+            self.hover_cool,
+            false,
+            active_scene,
+            self.weather,
+        );
+
+        // Compact status pill right beneath Coolby
+        let status_txt = if claude_streaming {
+            t(lang, "Mengetik...", "Thinking...")
+        } else if self.pomodoro.running {
+            t(lang, "Fokus", "Focus")
+        } else {
+            "Coolby"
+        };
+        let status_col = if claude_streaming {
+            LED_MINT
+        } else if self.pomodoro.running {
+            SKY_CYAN
+        } else {
+            pal.text_muted
+        };
+        ui.painter().text(
+            Pos2::new(col_rect.center().x, pet_rect.bottom() + 8.0),
+            Align2::CENTER_CENTER,
+            status_txt,
+            FontId::proportional(10.5),
+            status_col,
+        );
+
+        let tip = if claude_streaming {
+            t(
+                lang,
+                "Coolby menemani Claude menjawab... (klik untuk panel Coolby)",
+                "Coolby is helping Claude respond... (click for Coolby panel)",
+            )
+        } else {
+            t(
+                lang,
+                "Coolby di Terminal · Klik untuk panel Coolby, klik kanan untuk sapaan",
+                "Coolby in Terminal · Click for Coolby panel, right-click to chat",
+            )
+        };
+        let clicked = resp.clone().on_hover_text(tip).clicked();
+        if resp.secondary_clicked() {
+            self.say_random_phrase(lang);
+        }
+        clicked
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -542,6 +661,7 @@ impl CoolbyPet {
         upcoming_reminders: &[(String, String, String, String, String)],
         fired_alert: Option<&(String, String, String, String, String)>,
         animate: bool,
+        draw_avatar: bool,
     ) -> Option<CoolbyEvent> {
         let mut event = None;
         let screen = ctx.screen_rect();
@@ -551,7 +671,7 @@ impl CoolbyPet {
         let pos = self.pos.get_or_insert_with(|| {
             Pos2::new(
                 (screen.right() - pet_size.x - 16.0).max(20.0),
-                (screen.bottom() - pet_size.y - 10.0).max(80.0),
+                (screen.bottom() - pet_size.y - 44.0).max(80.0),
             )
         });
         pos.x = pos
@@ -559,7 +679,7 @@ impl CoolbyPet {
             .clamp(screen.left() + 8.0, (screen.right() - pet_size.x - 8.0).max(8.0));
         pos.y = pos
             .y
-            .clamp(screen.top() + 58.0, (screen.bottom() - pet_size.y - 8.0).max(58.0));
+            .clamp(screen.top() + 58.0, (screen.bottom() - pet_size.y - 40.0).max(58.0));
         let cur_pos = *pos;
 
         let now = Instant::now();
@@ -594,8 +714,8 @@ impl CoolbyPet {
             None
         };
 
-        // 1. Floating Speech Bubble above Coolby
-        if !self.panel_open {
+        // 1. Floating Speech Bubble above Coolby (skipped when Coolby is docked or minimized)
+        if draw_avatar && !self.panel_open && !self.minimized {
             if let Some((text, is_alert)) = bubble_text {
                 let bubble_w = 230.0_f32;
                 let bx = (cur_pos.x + pet_size.x * 0.5 - bubble_w * 0.5)
@@ -653,7 +773,37 @@ impl CoolbyPet {
             }
         }
 
-        // 2. Draggable Floating Coolby Avatar
+        // 2. Draggable Floating Coolby Avatar (skipped when docked inside Claude Terminal)
+        if draw_avatar && self.minimized {
+            let pill_pos = Pos2::new(
+                (screen.right() - 102.0).max(16.0),
+                (screen.bottom() - 62.0).max(60.0),
+            );
+            egui::Area::new(Id::new("coolby_minimized_pill"))
+                .fixed_pos(pill_pos)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("● Coolby ▴")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(LED_MINT),
+                            )
+                            .fill(pal.bg_modal)
+                            .stroke(Stroke::new(1.0_f32, LED_MINT.linear_multiply(0.65)))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(86.0, 24.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(t(lang, "Tampilkan kembali Coolby", "Restore Coolby"))
+                        .clicked()
+                    {
+                        self.minimized = false;
+                    }
+                });
+        } else if draw_avatar {
         egui::Area::new(Id::new("coolby_floating_pet"))
             .fixed_pos(cur_pos)
             .order(egui::Order::Foreground)
@@ -699,9 +849,64 @@ impl CoolbyPet {
                     self.weather,
                 );
 
+                // Quick minimize badge in top-right corner when hovered (so Coolby never blocks UI buttons)
+                let min_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - 20.0, rect.top() + 2.0),
+                    Vec2::splat(18.0),
+                );
+                let pointer_near = ctx
+                    .input(|i| i.pointer.hover_pos())
+                    .map(|p| rect.expand(6.0).contains(p))
+                    .unwrap_or(false);
+                if pointer_near {
+                    let min_resp = ui.interact(
+                        min_rect,
+                        Id::new("coolby_min_btn"),
+                        Sense::click(),
+                    );
+                    ui.painter().circle_filled(
+                        min_rect.center(),
+                        8.5,
+                        if min_resp.hovered() {
+                            pal.accent
+                        } else {
+                            pal.bg_modal
+                        },
+                    );
+                    ui.painter().circle_stroke(
+                        min_rect.center(),
+                        8.5,
+                        Stroke::new(1.0_f32, pal.border_strong),
+                    );
+                    ui.painter().text(
+                        min_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "−",
+                        FontId::proportional(12.0),
+                        Color32::WHITE,
+                    );
+                    if min_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(t(lang, "Perkecil Coolby (atau seret untuk geser)", "Minimize Coolby (or drag to move)"))
+                        .clicked()
+                    {
+                        self.minimized = true;
+                        self.panel_open = false;
+                    }
+                }
+
                 // Authentic right-click Coolby context menu from rachmatsumo/coolby!
                 resp.clone().context_menu(|ui| {
                     ui.set_min_width(210.0);
+                    if ui
+                        .button(t(lang, "Perkecil Coolby ke Sudut", "Minimize Coolby to Corner"))
+                        .clicked()
+                    {
+                        self.minimized = true;
+                        self.panel_open = false;
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui
                         .button(t(
                             lang,
@@ -826,6 +1031,7 @@ impl CoolbyPet {
                     "Coolby — Left-click for Quick Panel (Notes, Pomodoro, Game) • Right-click for Activities & Weather",
                 ));
             });
+        }
 
         // 3. Compact Quick-Note & Quick-Reminder Popover beside Coolby
         if self.panel_open {

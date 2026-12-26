@@ -46,13 +46,13 @@ impl Palette {
                 text_primary: Color32::from_rgb(240, 241, 243),
                 text_secondary: Color32::from_rgb(168, 170, 176),
                 text_muted: Color32::from_rgb(120, 122, 129),
-                accent: Color32::from_rgb(56, 152, 246),
-                accent_soft: Color32::from_rgba_unmultiplied(56, 152, 246, 40),
-                emerald: Color32::from_rgb(45, 224, 160),
-                emerald_soft: Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+                accent: Color32::from_rgb(76, 166, 255),
+                accent_soft: Color32::from_rgb(28, 45, 68),
+                emerald: Color32::from_rgb(52, 226, 165),
+                emerald_soft: Color32::from_rgb(20, 54, 40),
                 amber: Color32::from_rgb(251, 191, 36),
-                danger: Color32::from_rgb(248, 113, 113),
-                danger_soft: Color32::from_rgba_unmultiplied(239, 68, 68, 34),
+                danger: Color32::from_rgb(252, 129, 129),
+                danger_soft: Color32::from_rgb(68, 28, 34),
             }
         } else {
             Self {
@@ -71,13 +71,13 @@ impl Palette {
                 text_primary: Color32::from_rgb(24, 26, 29),
                 text_secondary: Color32::from_rgb(92, 97, 107),
                 text_muted: Color32::from_rgb(140, 145, 155),
-                accent: Color32::from_rgb(33, 108, 222),
-                accent_soft: Color32::from_rgba_unmultiplied(33, 108, 222, 26),
+                accent: Color32::from_rgb(29, 102, 216),
+                accent_soft: Color32::from_rgb(225, 238, 255),
                 emerald: Color32::from_rgb(5, 150, 105),
-                emerald_soft: Color32::from_rgba_unmultiplied(16, 185, 129, 28),
+                emerald_soft: Color32::from_rgb(218, 247, 232),
                 amber: Color32::from_rgb(217, 119, 6),
                 danger: Color32::from_rgb(220, 38, 38),
-                danger_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 24),
+                danger_soft: Color32::from_rgb(254, 228, 228),
             }
         }
     }
@@ -110,7 +110,11 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> Palette {
     visuals.extreme_bg_color = p.bg_input;
     visuals.faint_bg_color = p.bg_card;
     visuals.override_text_color = Some(p.text_primary);
-    visuals.selection.bg_fill = p.accent_soft;
+    visuals.selection.bg_fill = if dark {
+        Color32::from_rgb(38, 82, 134)
+    } else {
+        Color32::from_rgb(186, 216, 255)
+    };
     visuals.selection.stroke = Stroke::new(1.5_f32, p.accent);
 
     visuals.widgets.noninteractive.bg_fill = p.bg_sidebar;
@@ -147,8 +151,11 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> Palette {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    style.spacing.scroll.bar_width = 6.0;
-    style.spacing.scroll.floating = true;
+    // Dedicated non-overlapping scrollbars with clean breathing room from content everywhere
+    style.spacing.scroll.floating = false;
+    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.scroll.bar_inner_margin = 8.0;
+    style.spacing.scroll.bar_outer_margin = 3.0;
     ctx.set_style(style);
 
     p

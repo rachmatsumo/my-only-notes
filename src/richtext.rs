@@ -486,7 +486,7 @@ fn render_markdown_document(
                                 st.bold = *is_header;
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
-                                    emoji::render_inline_span(ui, emoji_cache, cell, st);
+                                    render_markdown_inline(ui, pal, emoji_cache, cell, st);
                                 });
                             }
                             ui.end_row();
@@ -595,6 +595,27 @@ fn render_markdown_document(
                 );
             });
             ui.add_space(2.0);
+        } else if let Some((num_lbl, rest)) = parse_numbered_list_line(trimmed) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("{num_lbl}  "))
+                        .font(egui::FontId::new(
+                            14.5,
+                            egui::FontFamily::Name("Bold".into()),
+                        ))
+                        .color(pal.accent),
+                );
+                render_markdown_inline(
+                    ui,
+                    pal,
+                    emoji_cache,
+                    rest,
+                    TextSpanStyle::normal(14.5, pal.text_primary),
+                );
+            });
+            ui.add_space(2.0);
         } else if trimmed.is_empty() {
             ui.add_space(7.0);
         } else {
@@ -669,6 +690,17 @@ fn render_markdown_document(
     }
 
     changed
+}
+
+fn parse_numbered_list_line(trimmed: &str) -> Option<(&str, &str)> {
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits <= 4 {
+        let after = &trimmed[digits..];
+        if let Some(rest) = after.strip_prefix(". ") {
+            return Some((&trimmed[..digits + 1], rest));
+        }
+    }
+    None
 }
 
 fn render_markdown_inline(

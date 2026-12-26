@@ -389,23 +389,37 @@ pub fn render_note_gantt(
                                         changed = true;
                                     }
                                     ui.label(RichText::new(t(lang, "Mulai:", "Start:")).size(11.0).color(pal.text_muted));
-                                    if ui
-                                        .add(
-                                            TextEdit::singleline(&mut tk.start)
-                                                .desired_width(86.0),
-                                        )
-                                        .changed()
-                                    {
+                                    if render_date_picker_button(
+                                        ui,
+                                        pal,
+                                        lang,
+                                        ui.make_persistent_id(("gantt_edit_start", &tk.id)),
+                                        &mut tk.start,
+                                    ) {
+                                        if let (Some(s), Some(e)) =
+                                            (parse_date_loose(&tk.start), parse_date_loose(&tk.end))
+                                        {
+                                            if e < s {
+                                                tk.end = fmt_date(s);
+                                            }
+                                        }
                                         changed = true;
                                     }
                                     ui.label(RichText::new(t(lang, "Selesai:", "End:")).size(11.0).color(pal.text_muted));
-                                    if ui
-                                        .add(
-                                            TextEdit::singleline(&mut tk.end)
-                                                .desired_width(86.0),
-                                        )
-                                        .changed()
-                                    {
+                                    if render_date_picker_button(
+                                        ui,
+                                        pal,
+                                        lang,
+                                        ui.make_persistent_id(("gantt_edit_end", &tk.id)),
+                                        &mut tk.end,
+                                    ) {
+                                        if let (Some(s), Some(e)) =
+                                            (parse_date_loose(&tk.start), parse_date_loose(&tk.end))
+                                        {
+                                            if e < s {
+                                                tk.end = fmt_date(s);
+                                            }
+                                        }
                                         changed = true;
                                     }
                                     ui.label(RichText::new("PIC:").size(11.0).color(pal.text_muted));
@@ -519,17 +533,39 @@ pub fn render_note_gantt(
                         .hint_text(t(lang, "Nama tugas / jadwal baru...", "New task / schedule item..."))
                         .desired_width(185.0),
                 );
-                ui.add(
-                    TextEdit::singleline(&mut state.new_start)
-                        .hint_text("YYYY-MM-DD")
-                        .desired_width(88.0),
-                );
+                if render_date_picker_button(
+                    ui,
+                    pal,
+                    lang,
+                    ui.make_persistent_id("gantt_new_start_dp"),
+                    &mut state.new_start,
+                ) {
+                    if let (Some(s), Some(e)) = (
+                        parse_date_loose(&state.new_start),
+                        parse_date_loose(&state.new_end),
+                    ) {
+                        if e < s {
+                            state.new_end = fmt_date(s);
+                        }
+                    }
+                }
                 ui.label(RichText::new("→").color(pal.text_muted));
-                ui.add(
-                    TextEdit::singleline(&mut state.new_end)
-                        .hint_text("YYYY-MM-DD")
-                        .desired_width(88.0),
-                );
+                if render_date_picker_button(
+                    ui,
+                    pal,
+                    lang,
+                    ui.make_persistent_id("gantt_new_end_dp"),
+                    &mut state.new_end,
+                ) {
+                    if let (Some(s), Some(e)) = (
+                        parse_date_loose(&state.new_start),
+                        parse_date_loose(&state.new_end),
+                    ) {
+                        if e < s {
+                            state.new_end = fmt_date(s);
+                        }
+                    }
+                }
                 ui.add(
                     TextEdit::singleline(&mut state.new_owner)
                         .hint_text(t(lang, "PIC (opsional)", "Owner (opt)"))
@@ -872,6 +908,207 @@ pub fn render_global_gantt_modal(
     }
 
     (store_changed, action)
+}
+
+pub(crate) fn render_date_picker_button(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    lang: Lang,
+    popup_id: egui::Id,
+    date_str: &mut String,
+) -> bool {
+    let today = Local::now().date_naive();
+    let cur = parse_date_loose(date_str).unwrap_or(today);
+    let mut picked = false;
+
+    let label = format!("📅 {}", fmt_date(cur));
+    let btn_resp = ui
+        .add(
+            egui::Button::new(
+                RichText::new(&label)
+                    .size(11.5)
+                    .monospace()
+                    .color(pal.text_primary),
+            )
+            .fill(pal.bg_input)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(Vec2::new(104.0, 26.0)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(t(lang, "Klik untuk pilih tanggal dari kalender", "Click to pick a date"));
+
+    if btn_resp.clicked() {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(popup_id, (cur.year(), cur.month())));
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+
+    egui::popup_above_or_below_widget(
+        ui,
+        popup_id,
+        &btn_resp,
+        egui::AboveOrBelow::Below,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            let (mut vy, mut vm) = ui
+                .ctx()
+                .data(|d| d.get_temp::<(i32, u32)>(popup_id))
+                .unwrap_or((cur.year(), cur.month()));
+
+            ui.set_min_width(224.0);
+            ui.set_max_width(224.0);
+
+            // Month navigation header
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("‹")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if vm == 1 {
+                        vm = 12;
+                        vy -= 1;
+                    } else {
+                        vm -= 1;
+                    }
+                }
+                ui.label(
+                    RichText::new(format!("{} {vy}", short_month_label(vm, lang)))
+                        .size(12.5)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+                if ui
+                    .small_button("›")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if vm == 12 {
+                        vm = 1;
+                        vy += 1;
+                    } else {
+                        vm += 1;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .small_button(RichText::new(t(lang, "Hari ini", "Today")).color(pal.accent))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *date_str = fmt_date(today);
+                        picked = true;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                });
+            });
+
+            ui.ctx().data_mut(|d| d.insert_temp(popup_id, (vy, vm)));
+            ui.add_space(4.0);
+
+            let cell_w = 30.0_f32;
+            let cell_h = 24.0_f32;
+            let wds = match lang {
+                Lang::Id => ["Sn", "Sl", "Rb", "Km", "Jm", "Sb", "Mg"],
+                Lang::En => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for wd in wds {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(cell_w, 16.0), Sense::hover());
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        wd,
+                        FontId::proportional(10.0),
+                        pal.text_muted,
+                    );
+                }
+            });
+
+            let grid = crate::home::build_calendar_grid(vy, vm);
+            for week in grid.chunks(7) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for cell in week {
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(cell_w, cell_h), Sense::click());
+                        if let Some(d) = *cell {
+                            let is_sel = d == cur;
+                            let is_today = d == today;
+                            if is_sel {
+                                ui.painter()
+                                    .rect_filled(r, CornerRadius::same(6), pal.accent);
+                            } else if resp.hovered() {
+                                ui.painter()
+                                    .rect_filled(r, CornerRadius::same(6), pal.bg_card_hover);
+                            }
+                            if is_today && !is_sel {
+                                ui.painter().rect_stroke(
+                                    r,
+                                    CornerRadius::same(6),
+                                    Stroke::new(1.0_f32, pal.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            ui.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                d.day().to_string(),
+                                FontId::proportional(11.0),
+                                if is_sel {
+                                    Color32::WHITE
+                                } else {
+                                    pal.text_primary
+                                },
+                            );
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                *date_str = fmt_date(d);
+                                picked = true;
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
+                    }
+                });
+            }
+        },
+    );
+
+    picked
+}
+
+fn short_month_label(m: u32, lang: Lang) -> &'static str {
+    match (lang, m) {
+        (Lang::Id, 1) => "Januari",
+        (Lang::Id, 2) => "Februari",
+        (Lang::Id, 3) => "Maret",
+        (Lang::Id, 4) => "April",
+        (Lang::Id, 5) => "Mei",
+        (Lang::Id, 6) => "Juni",
+        (Lang::Id, 7) => "Juli",
+        (Lang::Id, 8) => "Agustus",
+        (Lang::Id, 9) => "September",
+        (Lang::Id, 10) => "Oktober",
+        (Lang::Id, 11) => "November",
+        (Lang::Id, 12) => "Desember",
+        (Lang::En, 1) => "January",
+        (Lang::En, 2) => "February",
+        (Lang::En, 3) => "March",
+        (Lang::En, 4) => "April",
+        (Lang::En, 5) => "May",
+        (Lang::En, 6) => "June",
+        (Lang::En, 7) => "July",
+        (Lang::En, 8) => "August",
+        (Lang::En, 9) => "September",
+        (Lang::En, 10) => "October",
+        (Lang::En, 11) => "November",
+        (Lang::En, 12) => "December",
+        _ => "",
+    }
 }
 
 struct DisplayRow {
